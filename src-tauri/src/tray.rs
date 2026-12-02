@@ -26,6 +26,8 @@ static TRAY_LAST_EVENT: Mutex<Option<Instant>> = Mutex::new(None);
 static TRAY_TIMER_CLEANUP_PENDING: AtomicBool = AtomicBool::new(false);
 const TRAY_ICON_SIZE: usize = 32;
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../icons/32x32.rgba");
+const TRAY_TRANSIENT_UPDATE_ATTEMPTS: usize = 3;
+const TRAY_TRANSIENT_UPDATE_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 const OPEN_MAIN_WINDOW_ID: &str = "open_main_window";
 const OPEN_CONFIG_ID: &str = "open_config";
@@ -113,12 +115,74 @@ pub fn set_language(app: &AppHandle, language: &str) -> Result<(), String> {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return Ok(());
     };
-    let menu = build_tray_menu(app, tray_labels(language))?;
-    tray.set_menu(Some(menu))
-        .map_err(|err| format!("更新托盘菜单语言失败: {}", err))?;
-    tray.set_tooltip(Some(tray_tooltip(language, current_tray_active())))
-        .map_err(|err| format!("更新托盘提示语言失败: {}", err))?;
+    let mut menu_attempt = 0usize;
+    retry_transient_tray_update(
+        TRAY_TRANSIENT_UPDATE_ATTEMPTS,
+        TRAY_TRANSIENT_UPDATE_RETRY_DELAY,
+        || {
+            menu_attempt += 1;
+            if menu_attempt > 1 {
+                app_log::info(format!(
+                    "托盘菜单语言更新遇到临时系统错误，正在重试: attempt={}/{}",
+                    menu_attempt, TRAY_TRANSIENT_UPDATE_ATTEMPTS
+                ));
+            }
+            let menu = build_tray_menu(app, tray_labels(language))?;
+            tray.set_menu(Some(menu))
+                .map_err(|err| format!("更新托盘菜单语言失败: {}", err))
+        },
+    )?;
+    let mut tooltip_attempt = 0usize;
+    retry_transient_tray_update(
+        TRAY_TRANSIENT_UPDATE_ATTEMPTS,
+        TRAY_TRANSIENT_UPDATE_RETRY_DELAY,
+        || {
+            tooltip_attempt += 1;
+            if tooltip_attempt > 1 {
+                app_log::info(format!(
+                    "托盘提示语言更新遇到临时系统错误，正在重试: attempt={}/{}",
+                    tooltip_attempt, TRAY_TRANSIENT_UPDATE_ATTEMPTS
+                ));
+            }
+            tray.set_tooltip(Some(tray_tooltip(language, current_tray_active())))
+                .map_err(|err| format!("更新托盘提示语言失败: {}", err))
+        },
+    )?;
     Ok(())
+}
+
+fn is_transient_tray_error(error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    lowered.contains("-2147467259")
+        || lowered.contains("0x80004005")
+        || lowered.contains("e_fail")
+        || lowered.contains("unspecified error")
+}
+
+fn retry_transient_tray_update<F>(
+    max_attempts: usize,
+    retry_delay: Duration,
+    mut operation: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), String>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_error = String::new();
+    for attempt in 0..attempts {
+        match operation() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let can_retry = attempt + 1 < attempts && is_transient_tray_error(&err);
+                last_error = err;
+                if !can_retry {
+                    return Err(last_error);
+                }
+                std::thread::sleep(retry_delay);
+            }
+        }
+    }
+    Err(last_error)
 }
 
 fn build_tray_menu(app: &AppHandle, labels: TrayLabels) -> Result<Menu<tauri::Wry>, String> {
@@ -178,12 +242,16 @@ fn build_tray_menu(app: &AppHandle, labels: TrayLabels) -> Result<Menu<tauri::Wr
 }
 
 pub fn set_input_active(app: &AppHandle, active: bool) {
-    if let Ok(mut current) = tray_active().lock() {
-        *current = active;
-    }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
     };
+    let changed = tray_active()
+        .lock()
+        .map(|mut current| transition_tray_active(&mut current, active))
+        .unwrap_or(true);
+    if !changed {
+        return;
+    }
     let icon = if active {
         active_tray_icon()
     } else {
@@ -196,6 +264,14 @@ pub fn set_input_active(app: &AppHandle, active: bool) {
     if let Err(err) = tray.set_tooltip(Some(tooltip)) {
         app_log::warn(format!("更新托盘提示失败: {}", err));
     }
+}
+
+fn transition_tray_active(current: &mut bool, active: bool) -> bool {
+    if *current == active {
+        return false;
+    }
+    *current = active;
+    true
 }
 
 fn tray_labels(language: &str) -> TrayLabels {
@@ -453,10 +529,23 @@ fn normal_tray_icon() -> Image<'static> {
     Image::new(TRAY_ICON_RGBA, TRAY_ICON_SIZE as u32, TRAY_ICON_SIZE as u32)
 }
 
+fn active_tray_icon_rgba() -> &'static [u8] {
+    static ACTIVE_TRAY_ICON_RGBA: OnceLock<Vec<u8>> = OnceLock::new();
+    ACTIVE_TRAY_ICON_RGBA
+        .get_or_init(|| {
+            let mut rgba = TRAY_ICON_RGBA.to_vec();
+            paint_status_dot(&mut rgba);
+            rgba
+        })
+        .as_slice()
+}
+
 fn active_tray_icon() -> Image<'static> {
-    let mut rgba = TRAY_ICON_RGBA.to_vec();
-    paint_status_dot(&mut rgba);
-    Image::new_owned(rgba, TRAY_ICON_SIZE as u32, TRAY_ICON_SIZE as u32)
+    Image::new(
+        active_tray_icon_rgba(),
+        TRAY_ICON_SIZE as u32,
+        TRAY_ICON_SIZE as u32,
+    )
 }
 
 fn paint_status_dot(rgba: &mut [u8]) {
@@ -486,8 +575,9 @@ fn paint_status_dot(rgba: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        remaining_tray_quiet_time, stop_timers_on_current_thread_windows, tray_labels,
-        tray_tooltip, TRAY_LIBRARY_TIMER_IDS,
+        active_tray_icon_rgba, is_transient_tray_error, remaining_tray_quiet_time,
+        retry_transient_tray_update, stop_timers_on_current_thread_windows, transition_tray_active,
+        tray_labels, tray_tooltip, TRAY_ICON_SIZE, TRAY_LIBRARY_TIMER_IDS,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -640,5 +730,69 @@ mod tests {
         assert_eq!(labels.restart, "重启程序");
         assert_eq!(tray_tooltip("fr", false), "声写");
         assert_eq!(tray_tooltip("en", true), "VoxType · Listening");
+    }
+
+    #[test]
+    fn tray_active_transition_deduplicates_unchanged_state() {
+        let mut active = false;
+        assert!(!transition_tray_active(&mut active, false));
+        assert!(transition_tray_active(&mut active, true));
+        assert!(active);
+        assert!(!transition_tray_active(&mut active, true));
+        assert!(transition_tray_active(&mut active, false));
+        assert!(!active);
+    }
+
+    #[test]
+    fn active_tray_icon_rgba_is_cached_and_paints_green_status_dot() {
+        let first = active_tray_icon_rgba();
+        let second = active_tray_icon_rgba();
+
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(first.len(), TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4);
+        let center_offset = (24 * TRAY_ICON_SIZE + 24) * 4;
+        assert_eq!(
+            &first[center_offset..center_offset + 4],
+            &[34, 197, 94, 255]
+        );
+    }
+
+    #[test]
+    fn transient_tray_error_retry_recovers_and_skips_non_transient_errors() {
+        assert!(is_transient_tray_error(
+            "更新托盘菜单语言失败: tray icon error: Unspecified error (os error -2147467259)"
+        ));
+        assert!(is_transient_tray_error("HRESULT 0x80004005 (E_FAIL)"));
+        assert!(!is_transient_tray_error(
+            "创建托盘菜单失败: invalid menu item"
+        ));
+
+        let mut attempts = 0usize;
+        let recovered = retry_transient_tray_update(3, Duration::ZERO, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err("tray icon error: Unspecified error (os error -2147467259)".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(recovered.is_ok());
+        assert_eq!(attempts, 3);
+
+        let mut non_transient_attempts = 0usize;
+        let failed = retry_transient_tray_update(3, Duration::ZERO, || {
+            non_transient_attempts += 1;
+            Err("permanent error".to_string())
+        });
+        assert!(failed.is_err());
+        assert_eq!(non_transient_attempts, 1);
+
+        let mut exhausted_attempts = 0usize;
+        let exhausted = retry_transient_tray_update(3, Duration::ZERO, || {
+            exhausted_attempts += 1;
+            Err("Unspecified error (os error -2147467259)".to_string())
+        });
+        assert!(exhausted.is_err());
+        assert_eq!(exhausted_attempts, 3);
     }
 }

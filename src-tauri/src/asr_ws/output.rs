@@ -163,6 +163,15 @@ pub(super) fn handle_empty_transcript(
     overlay::run_for_generation(app, session, generation, overlay::hide);
 }
 
+fn overlay_error_payload<'a>(error_code: &'a str, error: &str) -> (&'a str, String) {
+    let code = error_code.trim();
+    if code == "PASTE_FAILED" {
+        ("paste_failed", overlay::PASTE_FAILED_TEXT.to_string())
+    } else {
+        (code, format!("识别失败: {}", error))
+    }
+}
+
 pub(super) fn emit_error(
     app: &AppHandle,
     session: &SessionController,
@@ -171,16 +180,12 @@ pub(super) fn emit_error(
     error: String,
 ) {
     app_log::warn(&error);
-    let message = if error_code == "PASTE_FAILED" {
-        overlay::PASTE_FAILED_TEXT.to_string()
-    } else {
-        format!("识别失败: {}", error)
-    };
+    let (status_code, message) = overlay_error_payload(error_code, &error);
     if session.is_current_generation(generation) {
-        if error_code == "PASTE_FAILED" {
-            overlay::update_status(app, "paste_failed", &message);
-        } else {
+        if status_code.is_empty() {
             overlay::update_text(app, message);
+        } else {
+            overlay::update_status(app, status_code, &message);
         }
     }
     let _ = app.emit(
@@ -202,10 +207,11 @@ pub(super) fn emit_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        finish_output_sent_session, run_optional_transcript_hooks,
+        finish_output_sent_session, overlay_error_payload, run_optional_transcript_hooks,
         should_hold_overlay_for_output_warning, PostPasteSideEffectsConfig,
     };
     use crate::config::AppConfig;
+    use crate::overlay;
     use crate::text_output::WARNING_CLIPBOARD_PARTIAL_RESTORE;
 
     #[test]
@@ -281,5 +287,20 @@ mod tests {
         );
         assert!(recent_called);
         assert!(hotword_called);
+    }
+
+    #[test]
+    fn overlay_error_payload_preserves_error_code_for_localization() {
+        let (code, fallback) = overlay_error_payload("PASTE_FAILED", "ignored");
+        assert_eq!(code, "paste_failed");
+        assert_eq!(fallback, overlay::PASTE_FAILED_TEXT);
+
+        let (code, fallback) = overlay_error_payload("ASR_CONNECT_TIMEOUT", "连接语音服务超时。");
+        assert_eq!(code, "ASR_CONNECT_TIMEOUT");
+        assert_eq!(fallback, "识别失败: 连接语音服务超时。");
+
+        let (code, fallback) = overlay_error_payload("  ", "未知错误");
+        assert_eq!(code, "");
+        assert_eq!(fallback, "识别失败: 未知错误");
     }
 }

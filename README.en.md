@@ -70,7 +70,7 @@ See the troubleshooting guide for installation, permissions, or connection issue
 
 For standard Doubao access, select the hourly or concurrent resource plan available on your account under advanced ASR settings. Each authentication mode keeps its own credentials.
 
-Speech recognition is enough for basic dictation. Under Speech & Polishing → AI polishing, you can test the model connection, enable polishing, and set its minimum length; auto-adaptation prefers the model's lowest supported reasoning tier (or compatible off strategy) and reserves extra polishing output headroom for models that still emit reasoning tokens, falling back to the original transcript if truncated. In Vocabulary & Context, you can edit the system prompt and user prompt template, preview the prompt, or restore the default.
+Speech recognition is enough for basic dictation. Under Speech & Polishing → AI polishing, you can test the model connection, enable polishing, and set its minimum length; auto-adaptation prefers the model's lowest supported reasoning tier (or compatible off strategy) and reserves extra polishing output headroom for models that still emit reasoning tokens, falling back to the original transcript if truncated, unusually short, or unusually long. In Vocabulary & Context, you can edit the system prompt and user prompt template, preview the prompt, or restore the default.
 
 Choose Natural, Formal, or Proofread only under AI polishing. Press an enabled trigger again while VoxType is polishing to output the original transcript immediately. When polishing changes the text, Home lets you compare or copy the original until you hide the window or start another recording.
 
@@ -85,12 +85,12 @@ After dictating from the tray, you can open Home to recover the original transcr
 | Right Ctrl | Off | Release Right Ctrl to toggle recording when enabled |
 | Middle mouse | Off | Press the middle button to toggle recording when enabled |
 | Paste method | `Ctrl + V` | Also supports `Shift + Insert` and clipboard-only output |
-| Restore clipboard after paste | On | VoxType tries to restore the previous contents |
+| Restore clipboard after paste | On | VoxType tries to restore previous contents, skipping restore if newer clipboard data is detected |
 | Mute system audio during recording | Off | Enable in Microphone settings to mute until recording ends |
 
 Backup triggers pause while you capture a new main shortcut. They resume when capture ends or loses focus.
 
-VoxType takes over each enabled extra trigger. With Right Ctrl enabled, Left Ctrl still works for copying, pasting, and the main shortcut. Turn off the Right Ctrl switch to use Right Ctrl combinations in other apps again.
+All backup triggers are off by default with no low-level keyboard/mouse hooks installed; hooks are only installed on demand when you enable a trigger, and VoxType takes over that key while enabled. With Right Ctrl enabled, Left Ctrl still works for copying, pasting, and the main shortcut. Turn off the Right Ctrl switch to use Right Ctrl combinations in other apps again.
 
 A valid shortcut combination is saved automatically. Press Esc or use Tab to move focus and keep the previous shortcut. Tab combinations with modifiers can be recorded.
 
@@ -98,7 +98,7 @@ A valid shortcut combination is saved automatically. Press Esc or use Tab to mov
 
 - **Hotwords** help with names, product names, acronyms, and technical terms.
 - **Writing context** describes preferences and use cases such as support tickets or meeting notes.
-- **Screen context** is on by default. When recording starts, VoxType captures the current display or window once: by default, it sends a compressed screenshot (up to 1600px on the long edge) to your multimodal LLM for polishing (text-only models automatically fall back to OCR and are remembered), while local Windows OCR still assists speech recognition. Under Vocabulary & Context → Screen context, you can change the capture scope, switch back to Windows OCR text only, preview both the compressed screenshot and OCR output, or adjust the OCR character limit in advanced settings.
+- **Screen context** is on by default. When recording starts (before the floating caption appears, and with the caption excluded from capture), VoxType captures the current display or window once, runs local Windows OCR first for speech recognition, and then compresses the same frame in the background (up to 1600px on the long edge) for multimodal LLM polishing (skipping encoding when polishing is off/unconfigured or on text-only models, which fall back to OCR automatically). Under Vocabulary & Context → Screen context, you can change the capture scope, switch back to Windows OCR text only, preview both the compressed screenshot and OCR output, or adjust the OCR character limit in advanced settings.
 - **Recent context** is off by default. Enable it for continuous dictation, with a separate switch for LLM use.
 - **Automatic hotword candidates** are off by default. When enabled, local history can be used to generate candidates for you to review.
 
