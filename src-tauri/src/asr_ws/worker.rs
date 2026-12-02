@@ -223,17 +223,22 @@ pub fn spawn_asr_worker(input: AsrWorkerInput) {
                         output.warning_code.as_deref(),
                     )
                 }) {
+                    let warning_code = output.warning_code.clone();
                     emit_output_warning(
                         &app,
                         &session,
                         generation,
                         &warning,
-                        output.warning_code.as_deref(),
+                        warning_code.as_deref(),
                     );
                     app_log::warn(format!("输出文本完成但存在提示: {warning}"));
                     let ui = config.ui.clone();
                     overlay::run_for_generation(&app, &session, generation, move |app| {
-                        overlay::show_message(app, &ui, warning);
+                        if let Some(code) = overlay_warning_status_code(warning_code.as_deref()) {
+                            overlay::show_status(app, &ui, code, &warning);
+                        } else {
+                            overlay::show_message(app, &ui, warning);
+                        }
                     });
                     thread::sleep(ATTENTION_OVERLAY_HOLD);
                     overlay::run_for_generation(&app, &session, generation, overlay::hide);
@@ -263,6 +268,10 @@ fn build_worker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 fn should_run_post_edit(is_current_generation: bool, config: &AppConfig, text: &str) -> bool {
     is_current_generation && !text.trim().is_empty() && llm_post_edit::should_polish(config, text)
+}
+
+fn overlay_warning_status_code(warning_code: Option<&str>) -> Option<&str> {
+    warning_code.map(str::trim).filter(|code| !code.is_empty())
 }
 
 fn original_for_preview<'a>(
@@ -328,7 +337,10 @@ async fn polish_with_delayed_status(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_worker_runtime, original_for_preview, should_run_post_edit};
+    use super::{
+        build_worker_runtime, original_for_preview, overlay_warning_status_code,
+        should_run_post_edit,
+    };
     use crate::asr::normalize_final_text;
     use crate::config::AppConfig;
     use std::time::Duration;
@@ -385,5 +397,19 @@ mod tests {
         assert!(should_run_post_edit(true, &config, long_text));
         assert!(!should_run_post_edit(false, &config, long_text));
         assert!(!should_run_post_edit(true, &config, "   "));
+    }
+
+    #[test]
+    fn overlay_warning_status_code_forwards_non_empty_codes_only() {
+        assert_eq!(
+            overlay_warning_status_code(Some("CLIPBOARD_RESTORE_FAILED")),
+            Some("CLIPBOARD_RESTORE_FAILED")
+        );
+        assert_eq!(
+            overlay_warning_status_code(Some(" CLIPBOARD_NON_RESTORABLE ")),
+            Some("CLIPBOARD_NON_RESTORABLE")
+        );
+        assert_eq!(overlay_warning_status_code(Some("   ")), None);
+        assert_eq!(overlay_warning_status_code(None), None);
     }
 }

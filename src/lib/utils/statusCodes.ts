@@ -12,6 +12,8 @@ const overlayStatusKeys: Record<string, CopyKey | undefined> = {
   paste_failed: "overlayStatusPasteFailed",
   PASTE_FAILED: "overlayStatusPasteFailed",
   CLIPBOARD_WRITE_FAILED: "overlayStatusClipboardWriteFailed",
+  CLIPBOARD_NON_RESTORABLE: "clipboardNonRestorableWarning",
+  CLIPBOARD_RESTORE_FAILED: "clipboardRestoreFailedWarning",
   MIC_DEVICE_NOT_FOUND: "overlayStatusMicMissing",
   MIC_START_FAILED: "overlayStatusMicStartFailed",
   MIC_STREAM_FAILED: "overlayStatusMicDisconnected",

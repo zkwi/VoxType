@@ -492,7 +492,7 @@ export const en = {
   "llmScreenRefConfigure": "Screen context settings",
   "llmPolishingDataHint": "When enabled, final transcripts that reach the minimum length are sent to your configured AI service. Recognition terms, writing/product preferences, budget-compacted screen OCR, and optional recent context are appended as reference information.",
   "llmPolishingDataHintScreenshot": "When enabled, final transcripts reaching the minimum length are sent to your AI service along with recognition terms, writing preferences, a compressed screenshot (with OCR fallback for text-only models), and optional recent context.",
-  "llmAutoTestDataHint": "After Base URL, API Key, model, or thinking adapter changes are saved, VoxType tests the thinking adapter automatically with a built-in sample. The test does not read the clipboard, recent context, or live screen screenshots/OCR.",
+  "llmAutoTestDataHint": "After Base URL, API Key, or model changes are saved, VoxType tests the thinking adapter automatically with a built-in sample (click Test manually if you switch Thinking adapter). The test does not read the clipboard, recent context, or live screen screenshots/OCR.",
   "autoHotwordsNeedsLlmApi": "Configure AI polishing before generating term suggestions.",
   "goApiConfig": "Open Speech & Polishing",
   "appKey": "App Key",

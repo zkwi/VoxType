@@ -492,7 +492,7 @@ export const zhTW = {
   "llmScreenRefConfigure": "前往螢幕上下文設定",
   "llmPolishingDataHint": "開啟後，達到最少字元數的最終辨識文字會送到你設定的大模型；使用者詞典、場景/產品偏好、按預算壓縮後的螢幕 OCR 和可選最近上下文會作為參考資訊追加。",
   "llmPolishingDataHintScreenshot": "開啟後，達到最少字元數的最終辨識文字會送到你設定的大模型；使用者詞典、場景/產品偏好、壓縮後的螢幕截圖（不支援識圖時自動退回 OCR）和可選最近上下文會作為參考資訊追加。",
-  "llmAutoTestDataHint": "儲存 Base URL、API Key、模型或思考適配策略後，會用內建樣例自動測試思考適配；測試不讀取剪貼簿、最近上下文或即時螢幕截圖與 OCR。",
+  "llmAutoTestDataHint": "儲存 Base URL、API Key 或模型後，會用內建樣例自動測試思考適配；手動切換思考適配檔位可按需點擊測試。測試不讀取剪貼簿、最近上下文或即時螢幕截圖與 OCR。",
   "autoHotwordsNeedsLlmApi": "需要先配置大模型 API 才能生成熱詞候選。",
   "goApiConfig": "設定語音與潤飾服務",
   "appKey": "App Key",

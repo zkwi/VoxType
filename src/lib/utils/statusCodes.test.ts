@@ -11,6 +11,8 @@ describe("localized status codes", () => {
     expect(overlayStatusText("paste_failed", "fallback", t)).toBe("translated:overlayStatusPasteFailed");
     expect(overlayStatusText("PASTE_FAILED", "fallback", t)).toBe("translated:overlayStatusPasteFailed");
     expect(overlayStatusText("CLIPBOARD_WRITE_FAILED", "fallback", t)).toBe("translated:overlayStatusClipboardWriteFailed");
+    expect(overlayStatusText("CLIPBOARD_NON_RESTORABLE", "fallback", t)).toBe("translated:clipboardNonRestorableWarning");
+    expect(overlayStatusText("CLIPBOARD_RESTORE_FAILED", "fallback", t)).toBe("translated:clipboardRestoreFailedWarning");
     expect(overlayStatusText("ASR_CONNECT_TIMEOUT", "fallback", t)).toBe("translated:overlayStatusAsrConnectTimeout");
     expect(overlayStatusText("ASR_CONNECT_FAILED", "fallback", t)).toBe("translated:overlayStatusAsrConnectFailed");
     expect(overlayStatusText("ASR_FINAL_TIMEOUT", "fallback", t)).toBe("translated:overlayStatusAsrFinalTimeout");
@@ -70,6 +72,7 @@ describe("3-language i18n accuracy and busy phase copy", () => {
     };
 
     for (const lang of languages) {
+      expect(copy[lang].llmAutoTestDataHint).not.toMatch(/模型或思考适配策略|模型或思考適配策略|or thinking adapter changes/);
       for (const key of keys) {
         const message = copy[lang][key];
         expect(message).toContain(adapterTerms[lang]);

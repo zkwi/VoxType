@@ -491,7 +491,7 @@ export const zhCN = {
   "llmScreenRefConfigure": "前往屏幕上下文设置",
   "llmPolishingDataHint": "开启后，达到最少字符数的最终识别文本会发送到你配置的大模型；用户词典、场景/产品偏好、按预算压缩后的屏幕 OCR 和可选最近上下文会作为参考信息追加。",
   "llmPolishingDataHintScreenshot": "开启后，达到最少字符数的最终识别文本会发送到你配置的大模型；用户词典、场景/产品偏好、压缩后的屏幕截图（不支持识图时自动回退 OCR）和可选最近上下文会作为参考信息追加。",
-  "llmAutoTestDataHint": "保存 Base URL、API Key、模型或思考适配策略后，会用内置样例自动测试思考适配；测试不读取剪贴板、最近上下文或实时屏幕截图与 OCR。",
+  "llmAutoTestDataHint": "保存 Base URL、API Key 或模型后，会用内置样例自动测试思考适配；手动切换思考适配档位可按需点击测试。测试不读取剪贴板、最近上下文或实时屏幕截图与 OCR。",
   "autoHotwordsNeedsLlmApi": "需要先配置大模型 API 才能生成热词候选。",
   "goApiConfig": "配置语音与润色服务",
   "appKey": "App Key",
