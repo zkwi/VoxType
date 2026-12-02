@@ -2,7 +2,8 @@ use super::errors::classify_asr_error;
 use super::output::{
     emit_error, emit_output_warning, emit_successful_final_text, finish_output_sent_session,
     handle_empty_transcript, record_successful_transcript_side_effects,
-    should_hold_overlay_for_output_warning, AsrFinalText, ATTENTION_OVERLAY_HOLD,
+    should_hold_overlay_for_output_warning, AsrFinalText, PostPasteSideEffectsConfig,
+    ATTENTION_OVERLAY_HOLD,
 };
 use crate::session::{SessionController, SessionPhase};
 use crate::{
@@ -54,7 +55,15 @@ pub fn spawn_asr_worker(input: AsrWorkerInput) {
             return;
         }
 
-        let runtime = match tokio::runtime::Runtime::new() {
+        if !session.is_current_generation(generation) {
+            app_log::info(format!(
+                "忽略启动前已过期的 ASR worker: generation={}",
+                generation
+            ));
+            return;
+        }
+
+        let runtime = match build_worker_runtime() {
             Ok(runtime) => runtime,
             Err(err) => {
                 let error = format!("启动 ASR 运行时失败: {}", err);
@@ -91,20 +100,27 @@ pub fn spawn_asr_worker(input: AsrWorkerInput) {
                 activity,
             })
             .await?;
-            let outcome = if !text.trim().is_empty() && llm_post_edit::should_polish(&config, &text)
-            {
+            let outcome = if should_run_post_edit(
+                session.is_current_generation(generation),
+                &config,
+                &text,
+            ) {
                 // 首包等待超时的 OCR 结果与并行编码的截图到这里通常已经返回，润色仍可拿来做参考。
                 // 只在确实要润色时才取：取用会记一条"已用于润色参考"的日志，不润色时不能记。
                 let post_edit_screen_context = screen_context.resolve_for_post_edit().await;
-                polish_with_delayed_status(
-                    &config,
-                    &text,
-                    &post_edit_screen_context,
-                    &app,
-                    &session,
-                    generation,
-                )
-                .await
+                if !session.is_current_generation(generation) {
+                    llm_post_edit::unchanged(&text)
+                } else {
+                    polish_with_delayed_status(
+                        &config,
+                        &text,
+                        &post_edit_screen_context,
+                        &app,
+                        &session,
+                        generation,
+                    )
+                    .await
+                }
             } else {
                 llm_post_edit::unchanged(&text)
             };
@@ -173,7 +189,12 @@ pub fn spawn_asr_worker(input: AsrWorkerInput) {
                             warning_code: llm_warning_code.map(str::to_string),
                         },
                     );
-                    record_successful_transcript_side_effects(&app, &text, duration);
+                    record_successful_transcript_side_effects(
+                        &app,
+                        PostPasteSideEffectsConfig::from_app_config(&config),
+                        &text,
+                        duration,
+                    );
                     app_log::info(format!(
                         "ASR session output sent: chars={}",
                         text.chars().count()
@@ -232,6 +253,16 @@ pub fn spawn_asr_worker(input: AsrWorkerInput) {
             }
         }
     });
+}
+
+fn build_worker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+fn should_run_post_edit(is_current_generation: bool, config: &AppConfig, text: &str) -> bool {
+    is_current_generation && !text.trim().is_empty() && llm_post_edit::should_polish(config, text)
 }
 
 fn original_for_preview<'a>(
@@ -297,8 +328,10 @@ async fn polish_with_delayed_status(
 
 #[cfg(test)]
 mod tests {
-    use super::original_for_preview;
+    use super::{build_worker_runtime, original_for_preview, should_run_post_edit};
     use crate::asr::normalize_final_text;
+    use crate::config::AppConfig;
+    use std::time::Duration;
 
     #[test]
     fn preview_keeps_the_normalized_original_only_when_polishing_changed_it() {
@@ -317,5 +350,40 @@ mod tests {
             assert_eq!(original_for_preview("润色结果", &original, false), None);
             assert_eq!(original_for_preview("", &original, true), None);
         }
+    }
+
+    #[test]
+    fn worker_runtime_uses_current_thread_flavor_and_runs_spawned_tasks() {
+        let runtime = build_worker_runtime().unwrap();
+        assert_eq!(
+            runtime.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+        let value = runtime.block_on(async {
+            let task = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                42_u32
+            });
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn stale_generation_skips_post_edit_before_llm_request() {
+        let mut config = AppConfig::default();
+        config.llm_post_edit.enabled = true;
+        config.llm_post_edit.min_chars = 5;
+        config.llm_post_edit.base_url = "https://example.com/v1".to_string();
+        config.llm_post_edit.api_key = "test-key".to_string();
+        config.llm_post_edit.model = "test-model".to_string();
+        let long_text = "这是一段足够触发大模型润色的识别文本";
+
+        assert!(should_run_post_edit(true, &config, long_text));
+        assert!(!should_run_post_edit(false, &config, long_text));
+        assert!(!should_run_post_edit(true, &config, "   "));
     }
 }

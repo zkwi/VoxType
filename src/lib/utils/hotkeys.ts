@@ -16,8 +16,10 @@ export function formatHotkey(value: string) {
     .join(" + ");
 }
 
-export function hotkeyFromKeyboardEvent(event: KeyboardEvent) {
-  const key = normalizedHotkeyMainKey(event.key);
+export function hotkeyFromKeyboardEvent(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey"> & { code?: string },
+) {
+  const key = normalizedHotkeyMainKey(event.key) || normalizedHotkeyMainKeyFromCode(event.code);
   if (!key) return "";
   const modifiers = [];
   if (event.ctrlKey) modifiers.push("Ctrl");
@@ -26,6 +28,15 @@ export function hotkeyFromKeyboardEvent(event: KeyboardEvent) {
   if (event.metaKey) modifiers.push("Win");
   if (modifiers.length === 0) return "";
   return [...modifiers, key].join(" + ");
+}
+
+export function normalizedHotkeyMainKeyFromCode(code: string | undefined) {
+  if (!code) return "";
+  const digitMatch = /^Digit([0-9])$/.exec(code);
+  if (digitMatch) return digitMatch[1];
+  const keyMatch = /^Key([A-Z])$/.exec(code);
+  if (keyMatch) return keyMatch[1];
+  return "";
 }
 
 export function normalizedHotkeyMainKey(key: string) {

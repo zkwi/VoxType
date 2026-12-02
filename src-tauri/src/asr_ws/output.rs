@@ -1,3 +1,4 @@
+use crate::config::AppConfig;
 use crate::session::{SessionController, SessionPhase};
 use crate::{app_log, config, hotword_history, overlay, stats, text_output};
 use serde::Serialize;
@@ -6,6 +7,21 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 pub(super) const ATTENTION_OVERLAY_HOLD: Duration = Duration::from_millis(1_800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PostPasteSideEffectsConfig {
+    pub(super) remember_recent_context: bool,
+    pub(super) append_hotword_history: bool,
+}
+
+impl PostPasteSideEffectsConfig {
+    pub(super) fn from_app_config(config: &AppConfig) -> Self {
+        Self {
+            remember_recent_context: config.context.enable_recent_context,
+            append_hotword_history: config.auto_hotwords.enabled,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AsrFinalText {
@@ -19,17 +35,34 @@ pub struct AsrFinalText {
     pub warning_code: Option<String>,
 }
 
+fn run_optional_transcript_hooks(
+    side_effects: PostPasteSideEffectsConfig,
+    remember_recent: impl FnOnce() -> Result<(), String>,
+    append_hotwords: impl FnOnce() -> Result<(), String>,
+) {
+    if side_effects.remember_recent_context {
+        if let Err(err) = remember_recent() {
+            app_log::warn(format!("写入 recent context 失败: {}", err));
+        }
+    }
+    if side_effects.append_hotword_history {
+        if let Err(err) = append_hotwords() {
+            app_log::warn(format!("写入自动热词历史失败: {}", err));
+        }
+    }
+}
+
 pub(super) fn record_successful_transcript_side_effects(
     app: &AppHandle,
+    side_effects: PostPasteSideEffectsConfig,
     text: &str,
     duration: f64,
 ) {
-    if let Err(err) = config::remember_recent_context(text) {
-        app_log::warn(format!("写入 recent context 失败: {}", err));
-    }
-    if let Err(err) = hotword_history::append_transcript(text) {
-        app_log::warn(format!("写入自动热词历史失败: {}", err));
-    }
+    run_optional_transcript_hooks(
+        side_effects,
+        || config::remember_recent_context(text),
+        || hotword_history::append_transcript(text),
+    );
     if let Err(err) = stats::append_event(text, duration) {
         app_log::warn(err);
     } else if let Err(err) = app.emit("usage-stats-updated", stats::load_stats_snapshot()) {
@@ -168,7 +201,11 @@ pub(super) fn emit_error(
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_output_sent_session, should_hold_overlay_for_output_warning};
+    use super::{
+        finish_output_sent_session, run_optional_transcript_hooks,
+        should_hold_overlay_for_output_warning, PostPasteSideEffectsConfig,
+    };
+    use crate::config::AppConfig;
     use crate::text_output::WARNING_CLIPBOARD_PARTIAL_RESTORE;
 
     #[test]
@@ -202,5 +239,47 @@ mod tests {
         let state = session.current_state();
         assert!(!state.recording);
         assert_eq!(state.phase, crate::session::SessionPhase::Succeeded);
+    }
+
+    #[test]
+    fn post_paste_hooks_short_circuit_when_features_are_disabled() {
+        let default_config = AppConfig::default();
+        let flags = PostPasteSideEffectsConfig::from_app_config(&default_config);
+        assert!(!flags.remember_recent_context);
+        assert!(!flags.append_hotword_history);
+
+        let mut recent_called = false;
+        let mut hotword_called = false;
+        run_optional_transcript_hooks(
+            flags,
+            || {
+                recent_called = true;
+                Ok(())
+            },
+            || {
+                hotword_called = true;
+                Ok(())
+            },
+        );
+        assert!(!recent_called);
+        assert!(!hotword_called);
+
+        let mut enabled_config = AppConfig::default();
+        enabled_config.context.enable_recent_context = true;
+        enabled_config.auto_hotwords.enabled = true;
+        let enabled_flags = PostPasteSideEffectsConfig::from_app_config(&enabled_config);
+        run_optional_transcript_hooks(
+            enabled_flags,
+            || {
+                recent_called = true;
+                Ok(())
+            },
+            || {
+                hotword_called = true;
+                Ok(())
+            },
+        );
+        assert!(recent_called);
+        assert!(hotword_called);
     }
 }

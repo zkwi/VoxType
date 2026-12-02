@@ -35,6 +35,10 @@ type OverlayControllerOptions = {
 
 export function createOverlayController(options: OverlayControllerOptions) {
   let measureCanvas: HTMLCanvasElement | undefined;
+  let measureContext: CanvasRenderingContext2D | null | undefined;
+  let lastCanvasFontSize = -1;
+  let cachedTextContentWidth: number | null = null;
+  let cachedAvailableTextHeight: number | null = null;
   let text = $state("");
   let mode = $state<OverlayMode>("single");
   let fontSize = $state(20);
@@ -68,9 +72,11 @@ export function createOverlayController(options: OverlayControllerOptions) {
   }
 
   function applyVisibility(value: boolean) {
+    const wasVisible = visible;
     visibilityRevision += 1;
     visible = value;
     dismissing = false;
+    if (value && !wasVisible) invalidateLayoutMetrics();
     if (value) poller.wake();
   }
 
@@ -94,6 +100,7 @@ export function createOverlayController(options: OverlayControllerOptions) {
   }
 
   function refreshLayout() {
+    invalidateLayoutMetrics();
     if (options.isOverlay()) applyText(text, true);
   }
 
@@ -103,6 +110,7 @@ export function createOverlayController(options: OverlayControllerOptions) {
     poller.wake();
     if (!uiConfigChanged(ui)) return;
     options.updateUi(ui);
+    invalidateLayoutMetrics();
     applyText(text, true);
   }
 
@@ -165,28 +173,43 @@ export function createOverlayController(options: OverlayControllerOptions) {
     poller.stop();
   }
 
+  function invalidateLayoutMetrics() {
+    cachedTextContentWidth = null;
+    cachedAvailableTextHeight = null;
+  }
+
   function textContentWidth() {
-    if (!textElement) {
+    if (cachedTextContentWidth !== null) return cachedTextContentWidth;
+    if (!textElement || textElement.clientWidth <= 0) {
       return Math.max(80, window.innerWidth - 88);
     }
 
     const styles = window.getComputedStyle(textElement);
     const paddingLeft = Number.parseFloat(styles.paddingLeft) || 0;
     const paddingRight = Number.parseFloat(styles.paddingRight) || 0;
-    return Math.max(80, textElement.clientWidth - paddingLeft - paddingRight);
+    cachedTextContentWidth = Math.max(80, textElement.clientWidth - paddingLeft - paddingRight);
+    return cachedTextContentWidth;
   }
 
   function measureText(value: string, size: number) {
-    measureCanvas ??= document.createElement("canvas");
-    const context = measureCanvas.getContext("2d");
-    if (!context) return Array.from(value).length * size;
-    context.font = `400 ${size}px "Microsoft YaHei", "Segoe UI", "PingFang SC", sans-serif`;
-    return context.measureText(value).width;
+    if (measureContext === undefined) {
+      measureCanvas ??= document.createElement("canvas");
+      measureContext = measureCanvas.getContext("2d");
+      lastCanvasFontSize = -1;
+    }
+    if (!measureContext) return Array.from(value).length * size;
+    if (lastCanvasFontSize !== size) {
+      measureContext.font = `400 ${size}px "Microsoft YaHei", "Segoe UI", "PingFang SC", sans-serif`;
+      lastCanvasFontSize = size;
+    }
+    return measureContext.measureText(value).width;
   }
 
   function availableTextHeight() {
+    if (cachedAvailableTextHeight !== null) return cachedAvailableTextHeight;
     if (textElement?.clientHeight) {
-      return Math.max(1, textElement.clientHeight);
+      cachedAvailableTextHeight = Math.max(1, textElement.clientHeight);
+      return cachedAvailableTextHeight;
     }
     return getOverlayAvailableTextHeight(window.innerHeight);
   }
@@ -236,6 +259,7 @@ export function createOverlayController(options: OverlayControllerOptions) {
     get textElement() { return textElement; },
     set textElement(value: HTMLDivElement | null) {
       textElement = value;
+      invalidateLayoutMetrics();
       if (value && options.isOverlay()) applyText(text, true);
     },
     get rootStyle() {

@@ -268,4 +268,30 @@ describe("overlay layout", () => {
       lines: ["这是一个超过十八个字的实时字幕测", "试文本"],
     });
   });
+
+  it("avoids eager character-by-character wrapping when single-line or balanced two-line layout succeeds", () => {
+    const singleCalls: string[] = [];
+    const singleLayout = resolveOverlayDisplayText("实时语音字幕测试", 72, 300, (value, fontSize) => {
+      singleCalls.push(value);
+      return measureByChar(value, fontSize);
+    });
+    expect(singleLayout).toEqual({
+      mode: "single",
+      fontSize: 20,
+      lineLimit: 1,
+      lines: ["实时语音字幕测试"],
+    });
+    expect(singleCalls).toEqual(["实时语音字幕测试"]);
+
+    // 长文本直接命中尾部候选时，不应为每个字号再跑一整遍从头到尾的 wrapOverlayText
+    const longText = "这是一段用于悬浮字幕布局性能审计的实时识别文本".repeat(50);
+    let callCount = 0;
+    const layout = resolveOverlayDisplayText(longText, 60, 314, (value, fontSize) => {
+      callCount += 1;
+      return measureByChar(value, fontSize);
+    });
+    expect(layout).toMatchObject({ mode: "double", lineLimit: 2 });
+    expect(layout.lines).toHaveLength(2);
+    expect(callCount).toBeLessThan(Array.from(longText).length);
+  });
 });

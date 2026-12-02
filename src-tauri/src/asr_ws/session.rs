@@ -11,7 +11,7 @@ use super::partial_text::{
 use crate::screen_context::PendingScreenContext;
 use crate::session::{SessionController, SessionPhase};
 use crate::{app_log, asr, asr_activity::AsrActivityReporter, config::AppConfig, protocol};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,10 +19,54 @@ use tauri::AppHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 const RESPONSE_POLL_TIMEOUT: Duration = Duration::from_millis(20);
 const ASR_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const WS_SEND_TIMEOUT: Duration = Duration::from_secs(8);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) async fn send_ws_message_with_timeout<S>(
+    websocket: &mut S,
+    message: Message,
+    timeout: Duration,
+    action: &str,
+) -> Result<(), String>
+where
+    S: Sink<Message, Error = WsError> + Unpin,
+{
+    tokio::time::timeout(timeout, websocket.send(message))
+        .await
+        .map_err(|_| format!("{}超时，请检查网络连接后重试。", action))?
+        .map_err(|err| format!("{}失败: {}", action, err))
+}
+
+pub(crate) async fn close_websocket_quietly<S>(websocket: &mut S)
+where
+    S: Sink<Message, Error = WsError> + Unpin,
+{
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, websocket.close()).await;
+}
+
+pub(crate) async fn abort_if_stale_generation<S>(
+    session: &SessionController,
+    generation: u64,
+    websocket: &mut S,
+    provider_label: &str,
+) -> Result<(), String>
+where
+    S: Sink<Message, Error = WsError> + Unpin,
+{
+    if session.is_current_generation(generation) {
+        return Ok(());
+    }
+    close_websocket_quietly(websocket).await;
+    app_log::info(format!(
+        "ASR 会话已过期，提前关闭 {} WebSocket: generation={}",
+        provider_label, generation
+    ));
+    Err("ASR session expired.".to_string())
+}
 
 pub(crate) async fn run_doubao_websocket_session(
     config: AppConfig,
@@ -47,31 +91,42 @@ pub(crate) async fn run_doubao_websocket_session(
     }
 
     // 握手不依赖屏幕 OCR，只有首包 payload 依赖；两者并行可省掉一次串行等待。
-    let (connect_result, screen_context_text) = futures_util::future::join(
-        await_asr_connect(connect_async(request), ASR_CONNECT_TIMEOUT),
-        screen_context.resolve(),
-    )
-    .await;
-    let (mut websocket, handshake) = connect_result?;
-    if let Some(log_id) = handshake
-        .headers()
-        .get("x-tt-logid")
-        .and_then(|value| value.to_str().ok())
-    {
-        app_log::info(format!("ASR WebSocket 已连接: logid={}", log_id));
-    } else {
-        app_log::info("ASR WebSocket 已连接");
-    }
+    // 在握手完成当下即记录纯建连耗时，便于与 OCR 等待耗时区分观察。
+    let connect_started = Instant::now();
+    let connect_future = async {
+        let result = await_asr_connect(connect_async(request), ASR_CONNECT_TIMEOUT).await;
+        if let Ok((_, ref handshake)) = result {
+            let elapsed_ms = connect_started.elapsed().as_millis();
+            if let Some(log_id) = handshake
+                .headers()
+                .get("x-tt-logid")
+                .and_then(|value| value.to_str().ok())
+            {
+                app_log::info(format!(
+                    "ASR WebSocket 已连接: elapsed_ms={}, logid={}",
+                    elapsed_ms, log_id
+                ));
+            } else {
+                app_log::info(format!("ASR WebSocket 已连接: elapsed_ms={}", elapsed_ms));
+            }
+        }
+        result
+    };
+    let (connect_result, screen_context_text) =
+        futures_util::future::join(connect_future, screen_context.resolve()).await;
+    let (mut websocket, _handshake) = connect_result?;
+    abort_if_stale_generation(&session, generation, &mut websocket, "豆包").await?;
     let payload = asr::build_request_payload(
         &config,
         asr::build_context_payload(&config, screen_context_text.as_deref()),
     );
-    websocket
-        .send(Message::Binary(
-            protocol::build_full_request(&payload, 1)?.into(),
-        ))
-        .await
-        .map_err(|err| format!("发送 ASR 首包失败: {}", err))?;
+    send_ws_message_with_timeout(
+        &mut websocket,
+        Message::Binary(protocol::build_full_request(&payload, 1)?.into()),
+        WS_SEND_TIMEOUT,
+        "发送 ASR 首包",
+    )
+    .await?;
     app_log::info("ASR 首包已发送");
 
     let mut seq = 2;
@@ -85,6 +140,7 @@ pub(crate) async fn run_doubao_websocket_session(
     let final_timeout =
         Duration::from_secs_f64(config.request.final_result_timeout_seconds.max(0.5));
     let mut display_text = String::new();
+    let mut last_final_candidate = String::new();
     let mut final_packet_text: Option<String> = None;
     let mut definitive_segments = Vec::new();
     let mut partial_limiter = PartialTextLimiter::new();
@@ -93,6 +149,8 @@ pub(crate) async fn run_doubao_websocket_session(
     let mut final_packet_settle_started: Option<Instant> = None;
 
     loop {
+        abort_if_stale_generation(&session, generation, &mut websocket, "豆包").await?;
+
         if !audio_finished {
             if !audio_input_closed {
                 loop {
@@ -102,6 +160,7 @@ pub(crate) async fn run_doubao_websocket_session(
                         Err(TryRecvError::Disconnected) => {
                             audio_input_closed = true;
                             pending_audio.close_input();
+                            audio_pacer.clamp_for_tail_flush();
                             end_packet_pending = true;
                             break;
                         }
@@ -112,12 +171,15 @@ pub(crate) async fn run_doubao_websocket_session(
             if audio_pacer.ready_to_send() {
                 if let Some(chunk) = pending_audio.pop_front() {
                     let is_last_audio_chunk = end_packet_pending && pending_audio.is_empty();
-                    websocket
-                        .send(Message::Binary(
+                    send_ws_message_with_timeout(
+                        &mut websocket,
+                        Message::Binary(
                             protocol::build_audio_request(seq, &chunk, is_last_audio_chunk)?.into(),
-                        ))
-                        .await
-                        .map_err(|err| format!("发送 ASR 音频包失败: {}", err))?;
+                        ),
+                        WS_SEND_TIMEOUT,
+                        "发送 ASR 音频包",
+                    )
+                    .await?;
                     if is_last_audio_chunk {
                         audio_finished = true;
                         end_packet_pending = false;
@@ -132,6 +194,7 @@ pub(crate) async fn run_doubao_websocket_session(
                             )
                             .is_none()
                         {
+                            close_websocket_quietly(&mut websocket).await;
                             return Err("ASR session expired.".to_string());
                         }
                         app_log::info("ASR 最后一包音频已发送");
@@ -140,12 +203,13 @@ pub(crate) async fn run_doubao_websocket_session(
                     }
                     seq += 1;
                 } else if end_packet_pending {
-                    websocket
-                        .send(Message::Binary(
-                            protocol::build_audio_request(seq, &[], true)?.into(),
-                        ))
-                        .await
-                        .map_err(|err| format!("发送 ASR 结束包失败: {}", err))?;
+                    send_ws_message_with_timeout(
+                        &mut websocket,
+                        Message::Binary(protocol::build_audio_request(seq, &[], true)?.into()),
+                        WS_SEND_TIMEOUT,
+                        "发送 ASR 结束包",
+                    )
+                    .await?;
                     audio_finished = true;
                     end_packet_pending = false;
                     final_wait_started = Some(Instant::now());
@@ -159,6 +223,7 @@ pub(crate) async fn run_doubao_websocket_session(
                         )
                         .is_none()
                     {
+                        close_websocket_quietly(&mut websocket).await;
                         return Err("ASR session expired.".to_string());
                     }
                     app_log::info("ASR 音频结束包已发送");
@@ -170,6 +235,7 @@ pub(crate) async fn run_doubao_websocket_session(
             websocket_response_poll_timeout(audio_finished, &audio_pacer, RESPONSE_POLL_TIMEOUT);
         match tokio::time::timeout(response_poll_timeout, websocket.next()).await {
             Ok(Some(Ok(Message::Binary(data)))) => {
+                abort_if_stale_generation(&session, generation, &mut websocket, "豆包").await?;
                 let parsed = protocol::parse_response(&data)?;
                 if !is_success_code(parsed.code) {
                     return Err(friendly_asr_service_error(parsed.code));
@@ -180,14 +246,20 @@ pub(crate) async fn run_doubao_websocket_session(
                     normalize_live_text(&asr::extract_final_text(parsed.payload_msg.as_ref()));
                 let settling_after_final = final_packet_settle_started.is_some();
                 let live_packet_text_seen = !packet_text.is_empty();
+                let display_changed = has_changed_non_empty_text(&packet_text, &display_text);
                 let mut definite_feedback_seen = false;
-                if live_packet_text_seen && packet_text != display_text {
+                if display_changed {
                     display_text = packet_text.clone();
                     if let Some(caption) = live_caption.update(&display_text) {
                         if let Some(text) = partial_limiter.emit_or_defer(&caption) {
                             emit_partial_text(&app, &text);
                         }
                     }
+                }
+                let final_changed =
+                    has_changed_non_empty_text(&final_packet_candidate, &last_final_candidate);
+                if final_changed {
+                    last_final_candidate = final_packet_candidate.clone();
                 }
                 let mut final_update_seen = false;
                 for segment in asr::extract_definite_segments(parsed.payload_msg.as_ref()) {
@@ -224,8 +296,8 @@ pub(crate) async fn run_doubao_websocket_session(
                     }
                 }
                 let effective_feedback_seen = doubao_packet_has_effective_feedback(
-                    &packet_text,
-                    &final_packet_candidate,
+                    display_changed,
+                    final_changed,
                     definite_feedback_seen,
                 );
                 if parsed.is_last_package {
@@ -247,6 +319,7 @@ pub(crate) async fn run_doubao_websocket_session(
                 break;
             }
         }
+        abort_if_stale_generation(&session, generation, &mut websocket, "豆包").await?;
         if let Some(text) = partial_limiter.emit_pending_if_ready() {
             emit_partial_text(&app, &text);
         }
@@ -277,26 +350,141 @@ pub(crate) async fn run_doubao_websocket_session(
     )
 }
 
+fn has_changed_non_empty_text(next: &str, previous: &str) -> bool {
+    !next.trim().is_empty() && next != previous
+}
+
 fn doubao_packet_has_effective_feedback(
-    packet_text: &str,
-    final_packet_candidate: &str,
+    display_changed: bool,
+    final_changed: bool,
     definite_feedback_seen: bool,
 ) -> bool {
-    !packet_text.trim().is_empty()
-        || !final_packet_candidate.trim().is_empty()
-        || definite_feedback_seen
+    display_changed || final_changed || definite_feedback_seen
 }
 
 #[cfg(test)]
 mod tests {
-    use super::doubao_packet_has_effective_feedback;
+    use super::{
+        abort_if_stale_generation, doubao_packet_has_effective_feedback,
+        has_changed_non_empty_text, send_ws_message_with_timeout,
+    };
+    use crate::session::SessionController;
+    use futures_util::Sink;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+    struct MockWsSink {
+        stall_send: bool,
+        closed: bool,
+        sent_count: usize,
+    }
+
+    impl Sink<Message> for MockWsSink {
+        type Error = WsError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.stall_send {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            self.sent_count += 1;
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            if self.stall_send {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.closed = true;
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
-    fn effective_feedback_requires_text_or_definite_update() {
-        assert!(!doubao_packet_has_effective_feedback("", "", false));
-        assert!(!doubao_packet_has_effective_feedback("   ", " ", false));
-        assert!(doubao_packet_has_effective_feedback("实时字幕", "", false));
-        assert!(doubao_packet_has_effective_feedback("", "最终文本", false));
-        assert!(doubao_packet_has_effective_feedback("", "", true));
+    fn effective_feedback_requires_text_change_or_definite_update() {
+        assert!(!has_changed_non_empty_text("", ""));
+        assert!(!has_changed_non_empty_text("   ", ""));
+        assert!(has_changed_non_empty_text("你好", ""));
+        // 豆包 result_type=full 静音期间会持续回传相同文本，不应重置 30s 无反馈计时器。
+        assert!(!has_changed_non_empty_text("你好", "你好"));
+        assert!(!has_changed_non_empty_text("", "你好"));
+        assert!(has_changed_non_empty_text("你好世界", "你好"));
+
+        assert!(!doubao_packet_has_effective_feedback(false, false, false));
+        assert!(doubao_packet_has_effective_feedback(true, false, false));
+        assert!(doubao_packet_has_effective_feedback(false, true, false));
+        assert!(doubao_packet_has_effective_feedback(false, false, true));
+    }
+
+    #[test]
+    fn ws_send_timeout_fails_promptly_when_sink_stalls() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut sink = MockWsSink {
+            stall_send: true,
+            closed: false,
+            sent_count: 0,
+        };
+
+        let err = runtime
+            .block_on(send_ws_message_with_timeout(
+                &mut sink,
+                Message::Binary(vec![1, 2, 3].into()),
+                Duration::from_millis(15),
+                "发送 ASR 音频包",
+            ))
+            .unwrap_err();
+
+        assert!(err.contains("发送 ASR 音频包超时"));
+        assert_eq!(sink.sent_count, 0);
+    }
+
+    #[test]
+    fn stale_generation_closes_websocket_and_exits_early() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let session = SessionController::default();
+        let mut sink = MockWsSink {
+            stall_send: false,
+            closed: false,
+            sent_count: 0,
+        };
+
+        // 当前 generation=0 应放行且不关闭连接。
+        assert!(runtime
+            .block_on(abort_if_stale_generation(&session, 0, &mut sink, "豆包"))
+            .is_ok());
+        assert!(!sink.closed);
+
+        // 过期 generation 应主动关闭连接并提前返回过期错误。
+        let err = runtime
+            .block_on(abort_if_stale_generation(&session, 99, &mut sink, "豆包"))
+            .unwrap_err();
+        assert_eq!(err, "ASR session expired.");
+        assert!(sink.closed);
     }
 }

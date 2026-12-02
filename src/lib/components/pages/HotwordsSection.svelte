@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { untrack } from "svelte";
+  import { syncMultilineDraft } from "$lib/app/autoHotwordsController.svelte";
   import ActionPanel from "$lib/components/common/ActionPanel.svelte";
   import SettingsJumpNav from "$lib/components/common/SettingsJumpNav.svelte";
   import AdvancedSettings from "$lib/components/common/AdvancedSettings.svelte";
@@ -99,6 +101,79 @@
 
   let showPromptAdvanced = $state(false);
   let showScreenContextAdvanced = $state(false);
+  let hotwordsDraft = $state("");
+  let acceptedAutoHotwordsDraft = $state("");
+  let promptContextDraft = $state("");
+
+  $effect.pre(() => {
+    const externalItems = config.context.hotwords;
+    const currentDraft = untrack(() => hotwordsDraft);
+    const nextDraft = syncMultilineDraft(currentDraft, externalItems);
+    if (nextDraft !== currentDraft) hotwordsDraft = nextDraft;
+  });
+
+  $effect.pre(() => {
+    const externalItems = config.auto_hotwords.accepted_hotwords;
+    const currentDraft = untrack(() => acceptedAutoHotwordsDraft);
+    const nextDraft = syncMultilineDraft(currentDraft, externalItems);
+    if (nextDraft !== currentDraft) acceptedAutoHotwordsDraft = nextDraft;
+  });
+
+  $effect.pre(() => {
+    const externalItems = config.context.prompt_context.map((item) => item.text);
+    const currentDraft = untrack(() => promptContextDraft);
+    const nextDraft = syncMultilineDraft(currentDraft, externalItems);
+    if (nextDraft !== currentDraft) promptContextDraft = nextDraft;
+  });
+
+  function handleHotwordsInput(value: string) {
+    hotwordsDraft = value;
+    onUpdateHotwords(value);
+  }
+
+  function handleTidyHotwords() {
+    onTidyHotwords();
+    hotwordsDraft = config.context.hotwords.join("\n");
+  }
+
+  function handleClearHotwords() {
+    const previous = config.context.hotwords;
+    onClearHotwords();
+    if (config.context.hotwords !== previous) {
+      hotwordsDraft = config.context.hotwords.join("\n");
+    }
+  }
+
+  function handleAcceptedAutoHotwordsInput(value: string) {
+    acceptedAutoHotwordsDraft = value;
+    onUpdateAcceptedAutoHotwords(value);
+  }
+
+  function handleTidyAcceptedAutoHotwords() {
+    onTidyAcceptedAutoHotwords();
+    acceptedAutoHotwordsDraft = config.auto_hotwords.accepted_hotwords.join("\n");
+  }
+
+  function handleClearAcceptedAutoHotwords() {
+    const previous = config.auto_hotwords.accepted_hotwords;
+    onClearAcceptedAutoHotwords();
+    if (config.auto_hotwords.accepted_hotwords !== previous) {
+      acceptedAutoHotwordsDraft = config.auto_hotwords.accepted_hotwords.join("\n");
+    }
+  }
+
+  function handleApplySelectedAutoHotwords() {
+    const previous = config.auto_hotwords.accepted_hotwords;
+    onApplySelectedAutoHotwords();
+    if (config.auto_hotwords.accepted_hotwords !== previous) {
+      acceptedAutoHotwordsDraft = config.auto_hotwords.accepted_hotwords.join("\n");
+    }
+  }
+
+  function handlePromptContextInput(value: string) {
+    promptContextDraft = value;
+    onUpdatePromptContext(value);
+  }
 
   $effect(() => {
     if (requestedPanel?.id === "settings-llm-prompt") showPromptAdvanced = true;
@@ -138,12 +213,12 @@
           <SettingTags tags={[t("tagSentToService")]} />
         </div>
         <div class="settings-inline-actions">
-          <button class="test-button" type="button" onclick={onTidyHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
-          <button class="test-button" type="button" onclick={onClearHotwords}><Trash2 size={16} />{t("clearHotwords")}</button>
+          <button class="test-button" type="button" onclick={handleTidyHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
+          <button class="test-button" type="button" onclick={handleClearHotwords}><Trash2 size={16} />{t("clearHotwords")}</button>
         </div>
       </div>
       <p class="field-hint">{t("customHotwordCount", { count: String(hotwordCount) })}</p>
-      <label><span>{t("customHotwords")}</span><textarea value={config.context.hotwords.join("\n")} oninput={(event) => onUpdateHotwords(event.currentTarget.value)}></textarea></label>
+      <label><span>{t("customHotwords")}</span><textarea value={hotwordsDraft} oninput={(event) => handleHotwordsInput(event.currentTarget.value)}></textarea></label>
       <p class="field-hint">{t("hotwordsPrivacyHint")}</p>
     </div>
     <div id="settings-auto-hotwords" class="form-panel auto-hotwords-panel">
@@ -183,13 +258,13 @@
               <span>{t("autoHotwordsAcceptedDescription")}</span>
             </div>
             <div class="settings-inline-actions">
-              <button class="test-button" type="button" onclick={onTidyAcceptedAutoHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
-              <button class="test-button" type="button" onclick={onClearAcceptedAutoHotwords}><Trash2 size={16} />{t("autoHotwordsAcceptedClear")}</button>
+              <button class="test-button" type="button" onclick={handleTidyAcceptedAutoHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
+              <button class="test-button" type="button" onclick={handleClearAcceptedAutoHotwords}><Trash2 size={16} />{t("autoHotwordsAcceptedClear")}</button>
             </div>
           </div>
           <label>
             <span>{t("autoHotwordsAcceptedList")}</span>
-            <textarea value={config.auto_hotwords.accepted_hotwords.join("\n")} oninput={(event) => onUpdateAcceptedAutoHotwords(event.currentTarget.value)}></textarea>
+            <textarea value={acceptedAutoHotwordsDraft} oninput={(event) => handleAcceptedAutoHotwordsInput(event.currentTarget.value)}></textarea>
           </label>
           <p class="field-hint">{t("autoHotwordsAcceptedHint")}</p>
         </div>
@@ -205,7 +280,7 @@
           <div class="auto-hotword-candidates">
             <div class="candidate-list-head">
               <strong>{t("autoHotwordsCandidatesTitle", { count: String(autoHotwordCandidates.length) })}</strong>
-              <button class="test-button" type="button" onclick={onApplySelectedAutoHotwords}>
+              <button class="test-button" type="button" onclick={handleApplySelectedAutoHotwords}>
                 <Check size={16} />{t("autoHotwordsApplySelected", { count: String(selectedAutoHotwordCount) })}
               </button>
             </div>
@@ -365,7 +440,7 @@
           <SettingTags tags={[t("tagLocalOnly"), t("tagPrivacySensitive")]} />
         </div>
       </div>
-      <label><span>{t("promptContext")}</span><textarea value={config.context.prompt_context.map((item) => item.text).join("\n")} oninput={(event) => onUpdatePromptContext(event.currentTarget.value)}></textarea></label>
+      <label><span>{t("promptContext")}</span><textarea value={promptContextDraft} oninput={(event) => handlePromptContextInput(event.currentTarget.value)}></textarea></label>
       <div class="toggle-grid">
         <label class="check"><input type="checkbox" bind:checked={config.context.enable_recent_context} onchange={(event) => onOptionEnabledNotice("enable_recent_context", event.currentTarget.checked)} />{t("useRecentContext")}</label>
         <label class="check"><input type="checkbox" bind:checked={config.llm_post_edit.use_recent_context} />{t("useRecentContextForLlm")}</label>

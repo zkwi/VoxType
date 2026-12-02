@@ -840,11 +840,7 @@ impl PcmNormalizer {
     fn push_u16(&mut self, data: &[u16], pending: &mut Vec<u8>) -> usize {
         let before = pending.len();
         for frame in data.chunks(self.source_channels) {
-            let samples = frame
-                .iter()
-                .map(|sample| *sample as i32 - 32768)
-                .collect::<Vec<_>>();
-            self.push_mono_sample(mix_centered_i32_frame(&samples), pending);
+            self.push_mono_sample(mix_u16_frame(frame), pending);
         }
         pending.len().saturating_sub(before)
     }
@@ -852,11 +848,7 @@ impl PcmNormalizer {
     fn push_u8(&mut self, data: &[u8], pending: &mut Vec<u8>) -> usize {
         let before = pending.len();
         for frame in data.chunks(self.source_channels) {
-            let samples = frame
-                .iter()
-                .map(|sample| (*sample as i32 - 128) << 8)
-                .collect::<Vec<_>>();
-            self.push_mono_sample(mix_centered_i32_frame(&samples), pending);
+            self.push_mono_sample(mix_u8_frame(frame), pending);
         }
         pending.len().saturating_sub(before)
     }
@@ -919,25 +911,32 @@ impl PcmNormalizer {
 }
 
 fn mix_i16_frame(frame: &[i16]) -> i16 {
-    let samples = frame
-        .iter()
-        .map(|sample| *sample as i32)
-        .collect::<Vec<_>>();
-    mix_centered_i32_frame(&samples)
+    mix_centered_i32_iter(frame.iter().map(|&sample| sample as i32))
 }
 
-fn mix_centered_i32_frame(frame: &[i32]) -> i16 {
-    if frame.is_empty() {
+fn mix_u16_frame(frame: &[u16]) -> i16 {
+    mix_centered_i32_iter(frame.iter().map(|&sample| sample as i32 - 32768))
+}
+
+fn mix_u8_frame(frame: &[u8]) -> i16 {
+    mix_centered_i32_iter(frame.iter().map(|&sample| (sample as i32 - 128) << 8))
+}
+
+fn mix_centered_i32_iter(mut samples: impl Iterator<Item = i32>) -> i16 {
+    let Some(first) = samples.next() else {
         return 0;
-    }
-    let sum = frame.iter().sum::<i32>();
-    let average = sum / frame.len() as i32;
-    let mut strongest = frame[0];
-    for sample in &frame[1..] {
+    };
+    let mut sum = first as i64;
+    let mut count = 1_i64;
+    let mut strongest = first;
+    for sample in samples {
+        sum += sample as i64;
+        count += 1;
         if sample.unsigned_abs() > strongest.unsigned_abs() {
-            strongest = *sample;
+            strongest = sample;
         }
     }
+    let average = (sum / count) as i32;
 
     if average.unsigned_abs().saturating_mul(2) < strongest.unsigned_abs() {
         clamp_i32_to_i16(strongest)
@@ -1436,5 +1435,42 @@ mod tests {
 
         buffer.flush();
         assert_eq!(rx.try_recv().unwrap(), vec![7]);
+    }
+
+    #[test]
+    fn zero_alloc_frame_mixers_match_expected_downmix_math() {
+        assert_eq!(super::mix_i16_frame(&[]), 0);
+        assert_eq!(super::mix_i16_frame(&[1234]), 1234);
+        assert_eq!(super::mix_i16_frame(&[1000, 3000]), 2000);
+        assert_eq!(super::mix_i16_frame(&[1200, -1200]), 1200);
+        assert_eq!(super::mix_i16_frame(&[100, -5000]), -5000);
+        assert_eq!(super::mix_i16_frame(&[i16::MIN, i16::MIN]), i16::MIN);
+        assert_eq!(super::mix_i16_frame(&[i16::MAX, i16::MAX]), i16::MAX);
+
+        // U16: 32768 -> 0, 0 -> -32768, 65535 -> 32767
+        assert_eq!(super::mix_u16_frame(&[]), 0);
+        assert_eq!(super::mix_u16_frame(&[32768, 32768]), 0);
+        assert_eq!(super::mix_u16_frame(&[33768, 35768]), 2000);
+        assert_eq!(super::mix_u16_frame(&[33968, 31568]), 1200);
+        assert_eq!(super::mix_u16_frame(&[0, 0]), i16::MIN);
+        assert_eq!(super::mix_u16_frame(&[u16::MAX, u16::MAX]), i16::MAX);
+
+        // U8: 128 -> 0, 0 -> -32768, 255 -> 32512
+        assert_eq!(super::mix_u8_frame(&[]), 0);
+        assert_eq!(super::mix_u8_frame(&[128, 128]), 0);
+        assert_eq!(super::mix_u8_frame(&[138, 148]), 3840);
+        assert_eq!(super::mix_u8_frame(&[138, 118]), 2560);
+        assert_eq!(super::mix_u8_frame(&[0, 0]), i16::MIN);
+        assert_eq!(super::mix_u8_frame(&[u8::MAX, u8::MAX]), 32512);
+
+        let mut u16_norm = PcmNormalizer::new(ASR_OUTPUT_SAMPLE_RATE, 2, ASR_OUTPUT_SAMPLE_RATE);
+        let mut pending = Vec::new();
+        u16_norm.push_u16(&[33768, 35768, 33968, 31568], &mut pending);
+        assert_eq!(pcm_bytes_to_i16(&pending), vec![2000, 1200]);
+
+        let mut u8_norm = PcmNormalizer::new(ASR_OUTPUT_SAMPLE_RATE, 2, ASR_OUTPUT_SAMPLE_RATE);
+        pending.clear();
+        u8_norm.push_u8(&[138, 148, 138, 118], &mut pending);
+        assert_eq!(pcm_bytes_to_i16(&pending), vec![3840, 2560]);
     }
 }

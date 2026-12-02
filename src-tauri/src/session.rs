@@ -81,6 +81,7 @@ struct InnerSession {
     message: String,
     error_code: Option<String>,
     generation: u64,
+    stop_grace_ms: u64,
     skip_post_editing: Option<watch::Sender<bool>>,
     audio_capture: Option<AudioCapture>,
     volume_state: Option<VolumeState>,
@@ -159,6 +160,7 @@ impl SessionController {
             inner.message = "Recording is starting.".to_string();
             inner.error_code = None;
             inner.generation = inner.generation.wrapping_add(1);
+            inner.stop_grace_ms = loaded.data.audio.stop_grace_ms;
             inner.skip_post_editing = None;
             inner.audio_capture = None;
             inner.volume_state = None;
@@ -356,9 +358,7 @@ impl SessionController {
     /// 若配置了尾音保留，会先进入 `Stopping`，短暂等待后再切到等待最终结果；
     /// generation 必须保持不变，避免旧 ASR worker 覆盖新会话状态。
     pub fn stop(&self, app: Option<AppHandle>) -> Result<SessionState, String> {
-        let loaded = config::load_config()?;
-        let grace_ms = loaded.data.audio.stop_grace_ms;
-        let generation = {
+        let (generation, grace_ms) = {
             let inner = self
                 .inner
                 .lock()
@@ -371,7 +371,10 @@ impl SessionController {
                     error_code: inner.error_code.clone(),
                 });
             }
-            inner.generation
+            if inner.phase != SessionPhase::Recording {
+                return Ok(state_from_inner(&inner));
+            }
+            (inner.generation, inner.stop_grace_ms)
         };
         let Some(state) = self.stop_generation_with_grace(
             app,
@@ -600,12 +603,47 @@ impl SessionController {
         Some((state_from_inner(&inner), guard_generation))
     }
 
+    fn force_stop_recording_generation(
+        &self,
+        generation: u64,
+        phase: SessionPhase,
+        message: &str,
+        error_code: Option<&str>,
+    ) -> Option<SessionState> {
+        let Ok(mut inner) = self.inner.lock() else {
+            app_log::warn("停止指定会话失败：session mutex poisoned");
+            return None;
+        };
+        if !inner.recording
+            || inner.generation != generation
+            || inner.phase != SessionPhase::Recording
+        {
+            return None;
+        }
+        inner.recording = false;
+        inner.phase = phase;
+        inner.message = message.to_string();
+        inner.error_code = error_code.map(str::to_string);
+        system_audio::safe_restore(inner.volume_state.take());
+        inner.audio_capture = None;
+        app_log::info(message);
+        Some(SessionState {
+            recording: false,
+            phase,
+            message: message.to_string(),
+            error_code: error_code.map(str::to_string),
+        })
+    }
+
     fn begin_stopping_generation(&self, generation: u64, message: &str) -> Option<SessionState> {
         let Ok(mut inner) = self.inner.lock() else {
             app_log::warn("停止指定会话失败：session mutex poisoned");
             return None;
         };
-        if !inner.recording || inner.generation != generation {
+        if !inner.recording
+            || inner.generation != generation
+            || inner.phase != SessionPhase::Recording
+        {
             return None;
         }
         inner.phase = SessionPhase::Stopping;
@@ -624,7 +662,7 @@ impl SessionController {
         log_source: &'static str,
     ) -> Option<SessionState> {
         if grace_ms == 0 {
-            let state = self.force_stop_generation(
+            let state = self.force_stop_recording_generation(
                 generation,
                 SessionPhase::WaitingFinalResult,
                 immediate_message,
@@ -1510,5 +1548,78 @@ mod tests {
             Duration::from_millis(250),
             Duration::from_millis(250),
         ));
+    }
+
+    #[test]
+    fn begin_stopping_generation_rejects_starting_and_stopping_reentry() {
+        let controller = SessionController::default();
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.recording = true;
+            inner.phase = SessionPhase::Starting;
+            inner.message = "Recording is starting.".to_string();
+            inner.generation = 50;
+            inner.stop_grace_ms = 250;
+        }
+
+        // Starting 阶段不得进入 Stopping，也不得被 stop() 覆盖。
+        assert!(controller
+            .begin_stopping_generation(50, "Recording is stopping.")
+            .is_none());
+        let state = controller.stop(None).unwrap();
+        assert_eq!(state.phase, SessionPhase::Starting);
+        assert!(state.recording);
+
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.phase = SessionPhase::Recording;
+            inner.message = "Recording started.".to_string();
+        }
+        let stopping = controller
+            .begin_stopping_generation(50, "Recording is stopping.")
+            .unwrap();
+        assert_eq!(stopping.phase, SessionPhase::Stopping);
+
+        // 已经在 Stopping 阶段时禁止重复进入或再次触发 stop_generation_with_grace。
+        assert!(controller
+            .begin_stopping_generation(50, "Duplicate stop.")
+            .is_none());
+        assert!(controller
+            .stop_generation_with_grace(None, 50, 0, "Immediate.", "Grace.", "duplicate")
+            .is_none());
+        let state = controller.stop(None).unwrap();
+        assert_eq!(state.phase, SessionPhase::Stopping);
+        assert!(state.recording);
+    }
+
+    #[test]
+    fn stop_uses_cached_stop_grace_ms_without_reloading_config() {
+        let immediate = SessionController::default();
+        {
+            let mut inner = immediate.inner.lock().unwrap();
+            inner.recording = true;
+            inner.phase = SessionPhase::Recording;
+            inner.generation = 60;
+            inner.stop_grace_ms = 0;
+        }
+        let state = immediate.stop(None).unwrap();
+        assert!(!state.recording);
+        assert_eq!(state.phase, SessionPhase::WaitingFinalResult);
+
+        let graced = SessionController::default();
+        {
+            let mut inner = graced.inner.lock().unwrap();
+            inner.recording = true;
+            inner.phase = SessionPhase::Recording;
+            inner.generation = 61;
+            inner.stop_grace_ms = 1;
+        }
+        let state = graced.stop(None).unwrap();
+        assert!(state.recording);
+        assert_eq!(state.phase, SessionPhase::Stopping);
+        std::thread::sleep(Duration::from_millis(280));
+        let final_state = graced.current_state();
+        assert!(!final_state.recording);
+        assert_eq!(final_state.phase, SessionPhase::WaitingFinalResult);
     }
 }

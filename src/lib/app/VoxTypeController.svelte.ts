@@ -136,12 +136,20 @@ import type {
 const copyRecentInputCommand = "copy_recent_input_text_to_clipboard";
 const configMigrationDismissedPrefix = "voxtype-config-migration-dismissed:";
 
+export function documentLanguageTag(value: Language): string {
+  if (value === "zh-TW") return "zh-Hant";
+  if (value === "zh-CN") return "zh-Hans";
+  return "en";
+}
+
 export function createVoxTypeController() {
 
   let snapshot = $state<AppSnapshot>(fallbackSnapshot);
   let config = $state<AppConfig>(clonePlain(fallbackConfig));
   let savedConfigFingerprint = $state(configFingerprint(fallbackConfig));
-  let settingsDirty = $derived(configFingerprint(config) !== savedConfigFingerprint);
+  let currentConfigFingerprint = $derived(configFingerprint(config));
+  let settingsDirty = $derived(currentConfigFingerprint !== savedConfigFingerprint);
+  let effectiveHotwordsList = $derived(mergedEffectiveHotwords(config));
   let recording = $state(false);
   let sessionPhase = $state<SessionPhase>("idle");
   let sessionErrorCode = $state<string | null>(null);
@@ -212,6 +220,7 @@ export function createVoxTypeController() {
   const privacy = createPrivacyController({
     t,
     safeInvoke,
+    getStatusMessage: () => statusMessage,
     showActionNotice: notifications.show,
     canConfirm: () => browser,
     refreshStats,
@@ -257,6 +266,7 @@ export function createVoxTypeController() {
     autoSaveDelayMs,
     t,
     getConfig: () => config,
+    getConfigFingerprint: () => currentConfigFingerprint,
     setConfig: (value) => {
       config = value;
     },
@@ -431,6 +441,7 @@ export function createVoxTypeController() {
       statusMessage = t("bridgeLoading");
       if (!isOverlay) syncTrayLanguage(savedLanguage);
     }
+    syncDocumentLanguage(language);
     let unlisteners: ReturnType<typeof registerNativeEventController> = [];
     if (isOverlay) {
       overlay.refreshLanguage();
@@ -513,8 +524,39 @@ export function createVoxTypeController() {
     };
   });
 
+  let configExitGuardActive = $derived(
+    shouldProtectUnsavedChanges(settingsDirty, configController.lastSaveError),
+  );
+  let derivedSetupStatusItems = $derived.by((): SetupStatusItem[] => {
+    const localStatus = localSetupStatusFromConfig(config);
+    return buildSetupStatusItems({
+      loading: setupStatusLoading,
+      configLoaded,
+      config,
+      setupStatus,
+      localStatus,
+      audioDevices,
+      asrStatus: currentAsrConnectionStatus(setupStatus ?? localStatus),
+      triggerText: formatEnabledTriggers(),
+      t,
+    });
+  });
+  let derivedSetupWarningCount = $derived(
+    setupStatusLoading && !setupStatus
+      ? 0
+      : derivedSetupStatusItems.filter((item) => !item.ok).length,
+  );
+  let localizedSetupWarnings = $derived(
+    localizeSetupWarnings(setupStatus?.warnings ?? [], t),
+  );
+  let llmTestSummary = $derived(summarizeLlmTestHistory(llmTestHistory));
+
   $effect(() => {
-    const fingerprint = configFingerprint(config);
+    syncDocumentLanguage(language);
+  });
+
+  $effect(() => {
+    const fingerprint = currentConfigFingerprint;
     const shouldSave =
       fingerprint !== savedConfigFingerprint &&
       configLoaded &&
@@ -531,7 +573,7 @@ export function createVoxTypeController() {
 
   $effect(() => {
     if (isOverlay || !hasTauriApi()) return;
-    const active = shouldProtectUnsavedChanges(settingsDirty, configController.lastSaveError);
+    const active = configExitGuardActive;
     void safeInvoke<void>("set_config_exit_guard", { active }, true);
   });
 
@@ -584,15 +626,25 @@ export function createVoxTypeController() {
     return value === "zh-CN" || value === "zh-TW" || value === "en";
   }
 
+  function syncDocumentLanguage(value: Language) {
+    if (!browser) return;
+    const nextLang = documentLanguageTag(value);
+    if (document.documentElement.lang !== nextLang) {
+      document.documentElement.lang = nextLang;
+    }
+  }
+
   function syncOverlayLanguage(event: StorageEvent) {
     if (event.key !== "voxtype-language" || !isAppLanguage(event.newValue)) return;
     language = event.newValue;
+    syncDocumentLanguage(event.newValue);
     overlay.refreshLanguage();
   }
 
   function setLanguage(value: string) {
     if (!isAppLanguage(value)) return;
     language = value;
+    syncDocumentLanguage(value);
     localStorage.setItem("voxtype-language", value);
     syncTrayLanguage(value);
     if (
@@ -975,24 +1027,6 @@ export function createVoxTypeController() {
       refreshed ? "success" : "error",
     );
   }
-  function setupStatusItems(): SetupStatusItem[] {
-    const localStatus = localSetupStatusFromConfig(config);
-    return buildSetupStatusItems({
-      loading: setupStatusLoading,
-      configLoaded,
-      config,
-      setupStatus,
-      localStatus,
-      audioDevices,
-      asrStatus: currentAsrConnectionStatus(setupStatus ?? localStatus),
-      triggerText: formatEnabledTriggers(),
-      t,
-    });
-  }
-  function setupWarningCount() {
-    if (setupStatusLoading && !setupStatus) return 0;
-    return setupStatusItems().filter((item) => !item.ok).length;
-  }
   function setupIsReady() {
     if (setupStatusLoading && !setupStatus) return false;
     const status = setupStatus ?? localSetupStatusFromConfig(config);
@@ -1056,7 +1090,7 @@ export function createVoxTypeController() {
   }
 
   function effectiveHotwords() {
-    return mergedEffectiveHotwords(config);
+    return effectiveHotwordsList;
   }
 
   function hotwordCount() {
@@ -1317,9 +1351,9 @@ export function createVoxTypeController() {
       configExists,
       setupChecking: setupStatusLoading && !setupStatus,
       setupStatusReady: setupIsReady(),
-      setupStatusItems: setupStatusItems(),
-      setupWarnings: localizeSetupWarnings(setupStatus?.warnings ?? [], t),
-      setupWarningCount: setupWarningCount(),
+      setupStatusItems: derivedSetupStatusItems,
+      setupWarnings: localizedSetupWarnings,
+      setupWarningCount: derivedSetupWarningCount,
       testingAsr,
       testingLlm,
       testingScreenContext,
@@ -1341,13 +1375,13 @@ export function createVoxTypeController() {
       showAutoHotwordDetails: autoHotwords.showDetails(),
       hasLlmApiConfig: hasLlmApiConfig(),
       hotwordCount: hotwordCount(),
-      effectiveHotwordCount: effectiveHotwords().length,
+      effectiveHotwordCount: effectiveHotwordsList.length,
       acceptedAutoHotwordCount: autoHotwords.acceptedCount(),
       selectedAutoHotwordCount: autoHotwords.selectedCount(),
       autoHotwordStatusText: autoHotwords.statusText(),
       llmApiStatusText: llmApiStatusText(),
       llmTestStatusText: llmTestStatusText(),
-      llmTestSummary: summarizeLlmTestHistory(llmTestHistory),
+      llmTestSummary,
       fieldError,
       candidateConfidenceLabel,
       formatHotkey,

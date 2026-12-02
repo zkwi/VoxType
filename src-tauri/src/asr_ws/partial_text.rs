@@ -14,7 +14,7 @@ pub(crate) fn emit_partial_text(app: &AppHandle, text: &str) {
     overlay::update_text(app, text.to_string());
 }
 
-pub(super) struct PartialTextLimiter {
+pub(crate) struct PartialTextLimiter {
     last_emit_at: Option<Instant>,
     last_text: String,
     pending_text: Option<String>,
@@ -45,7 +45,7 @@ impl LiveCaptionBuffer {
 }
 
 impl PartialTextLimiter {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             last_emit_at: None,
             last_text: String::new(),
@@ -53,7 +53,7 @@ impl PartialTextLimiter {
         }
     }
 
-    pub(super) fn emit_or_defer(&mut self, text: &str) -> Option<String> {
+    pub(crate) fn emit_or_defer(&mut self, text: &str) -> Option<String> {
         let text = text.trim();
         if text.is_empty() || text == self.last_text {
             return None;
@@ -65,7 +65,7 @@ impl PartialTextLimiter {
         None
     }
 
-    pub(super) fn emit_pending_if_ready(&mut self) -> Option<String> {
+    pub(crate) fn emit_pending_if_ready(&mut self) -> Option<String> {
         if !self.can_emit_now() {
             return None;
         }

@@ -73,10 +73,13 @@ export function resolveOverlayDisplayText(
     ? null
     : singleFontCandidates.find((size) => overlayLinesFitWidth([text], size, maxWidth, measureText)) ?? null;
 
-  if (singleFont !== null || !canFitOverlayLines(2, availableHeight, minDoubleLineFontSize)) {
-    const resolvedSingleFont = singleFont ?? preferredSingleFont;
-    const lines = limitOverlayLines(wrapOverlayText(text, resolvedSingleFont, maxWidth, measureText), 1);
-    return { mode: "single", fontSize: resolvedSingleFont, lineLimit: 1, lines };
+  if (singleFont !== null) {
+    return { mode: "single", fontSize: singleFont, lineLimit: 1, lines: [text] };
+  }
+
+  if (!canFitOverlayLines(2, availableHeight, minDoubleLineFontSize)) {
+    const lines = limitOverlayLines(wrapOverlayText(text, preferredSingleFont, maxWidth, measureText), 1);
+    return { mode: "single", fontSize: preferredSingleFont, lineLimit: 1, lines };
   }
 
   const maxDoubleFont = Math.min(
@@ -154,10 +157,9 @@ function layoutOverlayLines(
   measureText: (text: string, fontSize: number) => number,
   forceTail = false,
 ) {
-  const wrapped = wrapOverlayText(text, fontSize, maxWidth, measureText);
   // 显式换行按原样保留段落结构
   if (visibleLines < 2 || text.includes("\n")) {
-    return limitOverlayLines(wrapped, visibleLines);
+    return limitOverlayLines(wrapOverlayText(text, fontSize, maxWidth, measureText), visibleLines);
   }
 
   const fullTextCandidates = findOverlayLineCandidates(text, fontSize, maxWidth, measureText, false);
@@ -175,7 +177,7 @@ function layoutOverlayLines(
     return tailCandidates.best.lines;
   }
   return (tailCandidates.fallback ?? fullTextCandidates.fallback)?.lines ??
-    limitOverlayLines(wrapped, visibleLines);
+    limitOverlayLines(wrapOverlayText(text, fontSize, maxWidth, measureText), visibleLines);
 }
 
 /** 首行尽量利用可用宽度，同时为尾行保留足够内容，避免「机械对半」和「满行 + 孤字」两个极端。 */

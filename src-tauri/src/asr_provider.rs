@@ -134,15 +134,13 @@ pub(crate) async fn recognize_stream(input: RecognitionInput) -> Result<String, 
             .await
         }
         AsrProviderKind::AliyunFun => {
-            // 阿里云通道在建连前解析上下文，保持既有顺序。
-            let screen_context = input.screen_context.resolve().await;
             aliyun_asr::recognize_stream(
                 input.config,
                 input.audio_rx,
                 input.app,
                 input.session,
                 input.generation,
-                screen_context.as_deref(),
+                input.screen_context,
                 input.activity,
             )
             .await

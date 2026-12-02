@@ -15,6 +15,7 @@ type ConfigControllerOptions = {
   autoSaveDelayMs: number;
   t: (key: CopyKey, values?: Record<string, string>) => string;
   getConfig: () => AppConfig;
+  getConfigFingerprint?: () => string;
   setConfig: (config: AppConfig) => void;
   setSavedConfigFingerprint: (fingerprint: string) => void;
   getSettingsDirty: () => boolean;
@@ -43,6 +44,15 @@ export function createConfigController(options: ConfigControllerOptions) {
   let lastPersistedConfig = clonePlain(options.getConfig());
   let autoSaveTimer: number | undefined;
   let configSavedIndicatorTimer: number | undefined;
+  let activeSaveError = $derived(
+    lastSaveError && options.getSettingsDirty() && currentConfigFingerprint() === lastSaveErrorFingerprint
+      ? lastSaveError
+      : "",
+  );
+
+  function currentConfigFingerprint() {
+    return options.getConfigFingerprint ? options.getConfigFingerprint() : configFingerprint(options.getConfig());
+  }
 
   function clearAutoSaveTimer() {
     if (autoSaveTimer !== undefined) window.clearTimeout(autoSaveTimer);
@@ -118,7 +128,7 @@ export function createConfigController(options: ConfigControllerOptions) {
         lastPersistedConfig = clonePlain(result.data);
         clearSaveError();
         const resultFingerprint = configFingerprint(result.data);
-        const currentFingerprint = configFingerprint(options.getConfig());
+        const currentFingerprint = currentConfigFingerprint();
         options.setSavedConfigFingerprint(resultFingerprint);
         if (currentFingerprint === saveFingerprint) options.setConfig(result.data);
         options.setSnapshotHotkey(result.data.hotkey);
@@ -168,7 +178,7 @@ export function createConfigController(options: ConfigControllerOptions) {
       dirty: options.getSettingsDirty(),
       saving,
       savedRecently: configSavedRecently,
-      lastSaveError: activeSaveError(),
+      lastSaveError: activeSaveError,
     });
   }
 
@@ -191,11 +201,6 @@ export function createConfigController(options: ConfigControllerOptions) {
     options.setValidationErrors({});
   }
 
-  function activeSaveError() {
-    if (!options.getSettingsDirty()) return "";
-    return configFingerprint(options.getConfig()) === lastSaveErrorFingerprint ? lastSaveError : "";
-  }
-
   async function retryFailedSave() {
     return persistConfig({ enforceAuth: false, focusErrors: true });
   }
@@ -216,7 +221,7 @@ export function createConfigController(options: ConfigControllerOptions) {
   return {
     get saving() { return saving; },
     get configSavedRecently() { return configSavedRecently; },
-    get lastSaveError() { return activeSaveError(); },
+    get lastSaveError() { return activeSaveError; },
     applyLoadedConfig,
     scheduleAutoSaveConfig,
     handleConfigReverted,
