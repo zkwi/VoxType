@@ -7,9 +7,11 @@
     gotItLabel: string;
     dontShowAgainLabel: string;
     exitLabel: string;
+    cancelLabel: string;
     onConfirm: () => void;
     onDontShowAgain: () => void;
     onExit: () => void;
+    onCancel: () => void;
   };
 
   let {
@@ -19,23 +21,34 @@
     gotItLabel,
     dontShowAgainLabel,
     exitLabel,
+    cancelLabel,
     onConfirm,
     onDontShowAgain,
     onExit,
+    onCancel,
   }: Props = $props();
 </script>
 
 {#if visible}
   <div class="modal-backdrop" role="presentation">
-    <div class="close-prompt" role="dialog" aria-modal="true" aria-labelledby="close-prompt-title" tabindex="-1" use:focusTrap={{ initialFocus: ".primary", onEscape: onConfirm }}>
+    <div
+      class="close-prompt"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="close-prompt-title"
+      aria-describedby="close-prompt-body"
+      tabindex="-1"
+      use:focusTrap={{ initialFocus: ".primary", onEscape: onCancel }}
+    >
       <div>
         <h3 id="close-prompt-title">{title}</h3>
-        <p>{body}</p>
+        <p id="close-prompt-body">{body}</p>
       </div>
       <div class="close-prompt-actions">
-        <button class="primary" onclick={onConfirm}>{gotItLabel}</button>
-        <button onclick={onDontShowAgain}>{dontShowAgainLabel}</button>
-        <button class="danger" onclick={onExit}>{exitLabel}</button>
+        <button type="button" class="primary" onclick={onConfirm}>{gotItLabel}</button>
+        <button type="button" onclick={onDontShowAgain}>{dontShowAgainLabel}</button>
+        <button type="button" class="danger" onclick={onExit}>{exitLabel}</button>
+        <button type="button" onclick={onCancel}>{cancelLabel}</button>
       </div>
     </div>
   </div>

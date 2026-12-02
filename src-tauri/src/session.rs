@@ -189,6 +189,11 @@ impl SessionController {
             no_feedback_auto_stop_seconds,
             loaded.data.audio.mute_system_volume_while_recording
         ));
+        // 先发起屏幕截图采集再弹出悬浮窗，减少自身悬浮提示进入截图与 OCR 的概率，
+        // 同时先于麦克风启动和系统静音抢出 OCR 窗口；仅在 LLM 配置完整且未被判定为纯文本模型时编码截图。
+        let capture_image_for_llm = should_capture_screen_image_for_llm(&loaded.data);
+        let screen_context_rx =
+            screen_context::spawn_capture(&loaded.data.screen_context, capture_image_for_llm);
         if let Some(app) = app.as_ref() {
             overlay::show_status(app, &loaded.data.ui, "starting", overlay::STARTING_TEXT);
             let starting = SessionState {
@@ -199,13 +204,6 @@ impl SessionController {
             };
             emit_state(Some(app), &starting);
         }
-        // 屏幕 OCR 与（可选）压缩截图在独立线程里单次截图并行生成，先于麦克风启动和系统静音发起，
-        // 多抢出这段时间，让首包能用上 OCR 上下文，润色也能直接复用截图。
-        let capture_image_for_llm = loaded.data.screen_context.enabled
-            && loaded.data.llm_post_edit.enabled
-            && loaded.data.screen_context.uses_screenshot_for_llm();
-        let screen_context_rx =
-            screen_context::spawn_capture(&loaded.data.screen_context, capture_image_for_llm);
         let audio_capture = match audio::start_capture(
             &loaded.data.audio,
             Some(audio_tx),
@@ -1025,6 +1023,23 @@ fn should_finish_stop_tail_wait(elapsed: Duration, min_wait: Duration) -> bool {
     elapsed >= min_wait
 }
 
+fn should_capture_screen_image_for_llm(config: &config::AppConfig) -> bool {
+    let llm = &config.llm_post_edit;
+    if !config.screen_context.enabled
+        || !config.screen_context.uses_screenshot_for_llm()
+        || !llm.enabled
+    {
+        return false;
+    }
+    let base_url = llm.base_url.trim();
+    let api_key = llm.api_key.trim();
+    let model = llm.model.trim();
+    if base_url.is_empty() || api_key.is_empty() || model.is_empty() {
+        return false;
+    }
+    crate::llm_request_adapter::get_cached_model_vision_support(base_url, model) != Some(false)
+}
+
 fn is_processing_phase(phase: SessionPhase) -> bool {
     matches!(
         phase,
@@ -1621,5 +1636,44 @@ mod tests {
         let final_state = graced.current_state();
         assert!(!final_state.recording);
         assert_eq!(final_state.phase, SessionPhase::WaitingFinalResult);
+    }
+
+    #[test]
+    fn capture_image_for_llm_requires_complete_config_and_non_text_only_model() {
+        let mut config = crate::config::AppConfig::default();
+        config.screen_context.enabled = true;
+        config.screen_context.llm_mode =
+            crate::config::SCREEN_CONTEXT_LLM_MODE_SCREENSHOT.to_string();
+        config.llm_post_edit.enabled = true;
+        config.llm_post_edit.base_url = "https://session-vision-gate.invalid/v1".to_string();
+        config.llm_post_edit.api_key = "test-key".to_string();
+        config.llm_post_edit.model = "vision-capable-or-unknown".to_string();
+
+        // 配置完整且尚未判定不支持图片时应启用截图编码。
+        assert!(super::should_capture_screen_image_for_llm(&config));
+
+        // 任一必填项缺失（未配置完整）应跳过截图编码。
+        let mut missing_key = config.clone();
+        missing_key.llm_post_edit.api_key = "   ".to_string();
+        assert!(!super::should_capture_screen_image_for_llm(&missing_key));
+
+        let mut missing_model = config.clone();
+        missing_model.llm_post_edit.model.clear();
+        assert!(!super::should_capture_screen_image_for_llm(&missing_model));
+
+        // 切到仅 OCR 模式或关闭润色时应跳过。
+        let mut ocr_only = config.clone();
+        ocr_only.screen_context.llm_mode = crate::config::SCREEN_CONTEXT_LLM_MODE_OCR.to_string();
+        assert!(!super::should_capture_screen_image_for_llm(&ocr_only));
+
+        // 已缓存为不支持图片的纯文本模型应直接跳过截图编码。
+        let mut text_only = config.clone();
+        text_only.llm_post_edit.model = "cached-text-only-model".to_string();
+        crate::llm_request_adapter::store_cached_model_vision_support(
+            &text_only.llm_post_edit.base_url,
+            &text_only.llm_post_edit.model,
+            false,
+        );
+        assert!(!super::should_capture_screen_image_for_llm(&text_only));
     }
 }

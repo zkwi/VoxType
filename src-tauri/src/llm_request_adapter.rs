@@ -416,6 +416,11 @@ pub fn is_unsupported_image_error(error: &str) -> bool {
         || lower.contains("unsupported image")
         || lower.contains("text-only model")
         || lower.contains("text only model")
+        || lower.contains("only supports text")
+        || lower.contains("is not a vision")
+        || lower.contains("is not a multimodal")
+        || lower.contains("image is not supported")
+        || lower.contains("vision is not supported")
     {
         return true;
     }
@@ -1188,6 +1193,21 @@ mod tests {
         ));
         assert!(is_unsupported_image_error(
             "LLM 返回状态码: 404 Not Found; {\"id\":\"gen_5002\",\"message\":\"No endpoints found that support image input\"}"
+        ));
+        assert!(is_unsupported_image_error(
+            "LLM 返回状态码: 400 Bad Request; This endpoint only supports text inputs."
+        ));
+        assert!(is_unsupported_image_error(
+            "LLM 返回状态码: 400 Bad Request; deepseek-chat is not a vision model"
+        ));
+        assert!(is_unsupported_image_error(
+            "LLM 返回状态码: 400 Bad Request; selected model is not a multimodal model"
+        ));
+        assert!(is_unsupported_image_error(
+            "LLM 返回状态码: 400 Bad Request; image is not supported by this deployment"
+        ));
+        assert!(is_unsupported_image_error(
+            "LLM 返回状态码: 400 Bad Request; vision is not supported for this model"
         ));
 
         assert!(!is_unsupported_image_error(

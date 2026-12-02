@@ -42,4 +42,23 @@ describe("notification controller", () => {
     controller.advanceSessionRound();
     expect(controller.message).toBe("");
   });
+
+  it("exposes optional action icon and tone and clears them with the notice", () => {
+    const controller = createController();
+    controller.show("配置加载失败", "error", {
+      label: "重试加载",
+      icon: "retry",
+      tone: "error",
+      onClick: () => undefined,
+    });
+
+    expect(controller.actionLabel).toBe("重试加载");
+    expect(controller.actionIcon).toBe("retry");
+    expect(controller.actionTone).toBe("error");
+
+    controller.clear();
+    expect(controller.actionLabel).toBe("");
+    expect(controller.actionIcon).toBeUndefined();
+    expect(controller.actionTone).toBeUndefined();
+  });
 });

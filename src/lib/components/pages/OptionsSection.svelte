@@ -11,7 +11,7 @@
   import AdvancedSettings from "$lib/components/common/AdvancedSettings.svelte";
   import SettingsJumpNav from "$lib/components/common/SettingsJumpNav.svelte";
   import type { CopyKey, Language } from "$lib/i18n";
-  import { ClipboardCopy, Download, FileText, Keyboard, RefreshCw, ShieldCheck, Trash2 } from "lucide-svelte";
+  import { ClipboardCopy, Download, FileText, Keyboard, RefreshCw, ShieldCheck } from "lucide-svelte";
 
   type Translate = (key: CopyKey, values?: Record<string, string>) => string;
   type OverlayColorPreset = { label: CopyKey; background: string; text: string };
@@ -172,11 +172,23 @@
     </div>
     <div id="settings-output" class="form-panel">
       <div class="section-heading"><h3>{t("usageModeTitle")}</h3><p>{t("usageModeDescription")}</p></div>
-      <label class="check"><input type="checkbox" bind:checked={config.triggers.hotkey_enabled} />{t("enableMainHotkey")}</label>
+      <label class="check">
+        <input
+          type="checkbox"
+          bind:checked={config.triggers.hotkey_enabled}
+          onchange={(event) => {
+            if (!event.currentTarget.checked) onCancelHotkeyCapture();
+          }}
+        />{t("enableMainHotkey")}
+      </label>
       <div class="form-grid">
         <label class:field-invalid={Boolean(fieldError("hotkey") || hotkeyValidationMessage)}>
           <span>{t("hotkey")}</span>
-          <div class:recording={hotkeyCaptureState !== "idle"} class="hotkey-recorder">
+          <div
+            class:recording={hotkeyCaptureState !== "idle"}
+            class:disabled={!config.triggers.hotkey_enabled}
+            class="hotkey-recorder"
+          >
             <Keyboard size={16} />
             <input
               id="setting-hotkey"
@@ -184,6 +196,7 @@
               aria-invalid={Boolean(fieldError("hotkey") || hotkeyValidationMessage)}
               aria-describedby="setting-hotkey-help"
               readonly
+              disabled={!config.triggers.hotkey_enabled && !fieldError("hotkey") && !hotkeyValidationMessage}
               onblur={onCancelHotkeyCapture}
               value={hotkeyCaptureState === "idle"
                 ? formatHotkey(config.hotkey) || t("hotkeyUnset")
@@ -333,7 +346,7 @@
       <div class="form-grid">
         <label class:field-invalid={Boolean(fieldError("tray.close_behavior"))}>
           <span>{t("closeBehavior")}</span>
-          <select bind:value={config.tray.close_behavior}>
+          <select data-config-field="tray.close_behavior" aria-invalid={Boolean(fieldError("tray.close_behavior"))} bind:value={config.tray.close_behavior}>
             <option value="close_to_tray">{t("closeBehaviorCloseToTray")}</option>
             <option value="direct_exit">{t("closeBehaviorDirectExit")}</option>
             <option value="ask_every_time">{t("closeBehaviorAskEveryTime")}</option>
@@ -479,15 +492,41 @@
     cursor: pointer;
   }
 
+  .hotkey-recorder input:focus {
+    border: 0 !important;
+    outline: 0;
+    box-shadow: none !important;
+  }
+
   .hotkey-recorder :global(svg) {
     flex: 0 0 auto;
     color: var(--primary);
+  }
+
+  .hotkey-recorder:focus-within {
+    border-color: rgba(47, 128, 237, 0.55);
+    box-shadow: 0 0 0 3px rgba(47, 128, 237, 0.14);
   }
 
   .hotkey-recorder.recording {
     border-color: var(--primary);
     background: var(--primary-light);
     box-shadow: 0 0 0 3px rgba(47, 128, 237, 0.14);
+  }
+
+  .hotkey-recorder.disabled {
+    color: var(--text-muted);
+    background: #f8fafc;
+    border-color: var(--border);
+    opacity: 0.72;
+  }
+
+  .hotkey-recorder.disabled input {
+    cursor: not-allowed;
+  }
+
+  .hotkey-recorder.disabled :global(svg) {
+    color: var(--text-muted);
   }
 
   .field-invalid .hotkey-recorder {
@@ -623,7 +662,8 @@
       grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr));
     }
 
-    .caption-theme-head {
+    .caption-theme-head,
+    .caption-opacity-row {
       grid-template-columns: 1fr;
       align-items: stretch;
     }

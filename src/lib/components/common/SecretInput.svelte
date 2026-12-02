@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { Check, Copy, Eye, EyeOff, X } from "lucide-svelte";
 
   type Props = {
@@ -31,6 +32,7 @@
 
   let revealed = $state(false);
   let copyState = $state<"idle" | "copied" | "failed">("idle");
+  let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
   let hintId = $derived(hint ? `${id}-hint` : undefined);
   let errorId = $derived(error ? `${id}-error` : undefined);
   let describedBy = $derived([errorId, hintId].filter(Boolean).join(" ") || undefined);
@@ -38,14 +40,38 @@
     copyState === "copied" ? copiedLabel : copyState === "failed" ? copyFailedLabel : copyLabel,
   );
 
+  function clearCopyResetTimer() {
+    if (copyResetTimer !== undefined) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = undefined;
+    }
+  }
+
+  function scheduleCopyReset() {
+    clearCopyResetTimer();
+    copyResetTimer = setTimeout(() => {
+      copyState = "idle";
+      copyResetTimer = undefined;
+    }, 2000);
+  }
+
+  onDestroy(clearCopyResetTimer);
+
   async function copySecret() {
     if (!value) return;
+    clearCopyResetTimer();
     try {
       await navigator.clipboard.writeText(value);
       copyState = "copied";
     } catch {
       copyState = "failed";
     }
+    scheduleCopyReset();
+  }
+
+  function handleInput() {
+    clearCopyResetTimer();
+    copyState = "idle";
   }
 </script>
 
@@ -60,7 +86,7 @@
       type={revealed ? "text" : "password"}
       autocomplete="off"
       bind:value
-      oninput={() => (copyState = "idle")}
+      oninput={handleInput}
     />
     <span class="secret-input-actions">
       <button

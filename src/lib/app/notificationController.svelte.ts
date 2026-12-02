@@ -5,10 +5,14 @@ import {
 } from "$lib/utils/notificationPolicy";
 
 export type ActionNoticeKind = "success" | "info" | "warning" | "error";
+export type ActionNoticeActionIcon = "download" | "retry" | "none";
+export type ActionNoticeActionTone = "warning" | "error" | "primary";
 
 export type ActionNoticeAction = {
   label: string;
   busyLabel?: string;
+  icon?: ActionNoticeActionIcon;
+  tone?: ActionNoticeActionTone;
   isBusy?: () => boolean;
   onClick: () => void | Promise<void>;
 };
@@ -82,6 +86,8 @@ export function createNotificationController(options: NotificationControllerOpti
     get actionLabel() { return action?.label ?? ""; },
     get actionBusyLabel() { return action?.busyLabel ?? ""; },
     get actionBusy() { return action?.isBusy?.() ?? false; },
+    get actionIcon() { return action?.icon; },
+    get actionTone() { return action?.tone; },
     show,
     runAction,
     advanceSessionRound,

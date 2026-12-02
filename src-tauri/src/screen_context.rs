@@ -23,15 +23,18 @@ use windows::{
     Media::Ocr::OcrEngine,
     Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
     Win32::{
-        Foundation::{RECT, RPC_E_CHANGED_MODE},
+        Foundation::{POINT, RECT, RPC_E_CHANGED_MODE},
         Graphics::Gdi::{
             BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-            GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
-            BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-            MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+            GetDIBits, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
+            SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+            HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
         },
         System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
-        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect},
+        UI::WindowsAndMessaging::{
+            GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsZoomed,
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        },
     },
 };
 
@@ -213,7 +216,7 @@ pub fn spawn_capture(
     };
     thread::spawn(move || {
         let captured = match capture_context_bitmap(&config) {
-            Ok(image) => Arc::new(image),
+            Ok(image) => image,
             Err(err) => {
                 app_log::warn(format!("屏幕上下文捕获失败，已跳过: {}", err));
                 let _ = ocr_tx.send(Err(err.clone()));
@@ -224,48 +227,66 @@ pub fn spawn_capture(
             }
         };
 
-        if let Some(tx) = image_tx {
-            let image_for_encode = Arc::clone(&captured);
-            thread::spawn(move || {
-                let encoded = encode_screen_image(&image_for_encode, started_at);
-                match &encoded {
-                    Ok(image) => app_log::info(format!(
-                        "屏幕截图已编码: mime={}, bytes={}, size={}x{}, source={}x{}, elapsed_ms={}",
-                        image.mime_type,
-                        image.bytes_len,
-                        image.width,
-                        image.height,
-                        image.source_width,
-                        image.source_height,
-                        image.elapsed_ms
-                    )),
-                    Err(err) => app_log::warn(format!("屏幕截图编码失败，已跳过: {}", err)),
-                }
-                let _ = tx.send(encoded);
-            });
-        }
-
-        let ocr_result = recognize_image_context(&captured, &config, started_at);
-        match &ocr_result {
-            Ok(snapshot) => app_log::info(format!(
-                "屏幕 OCR 上下文已生成: chars={}, elapsed_ms={}, language={}, image={}x{}",
-                snapshot.text.chars().count(),
-                snapshot.elapsed_ms,
-                snapshot.selected_language,
-                snapshot.image_width,
-                snapshot.image_height
-            )),
-            Err(err) => app_log::warn(format!("屏幕 OCR 识别失败，已跳过: {}", err)),
-        }
-        let _ = ocr_tx.send(ocr_result);
+        // 0-500ms 首包窗口里让 Windows OCR 独享 CPU/内存带宽；OCR 结束后立即在同一线程对同一帧
+        // 做截图编码，避免 4K 画面下两路缩放竞争拉高 OCR 超时率，同时不增加停录到粘贴耗时。
+        run_capture_pipeline(
+            &captured,
+            ocr_tx,
+            image_tx,
+            |image| recognize_image_context(image, &config, started_at),
+            |image| encode_screen_image(image, Instant::now()),
+        );
     });
     Some(ScreenContextReceivers { ocr_rx, image_rx })
+}
+
+fn run_capture_pipeline<FOcr, FEncode>(
+    captured: &CapturedImage,
+    ocr_tx: mpsc::Sender<Result<ScreenContextSnapshot, String>>,
+    image_tx: Option<mpsc::Sender<Result<EncodedScreenImage, String>>>,
+    run_ocr: FOcr,
+    run_encode: FEncode,
+) where
+    FOcr: FnOnce(&CapturedImage) -> Result<ScreenContextSnapshot, String>,
+    FEncode: FnOnce(&CapturedImage) -> Result<EncodedScreenImage, String>,
+{
+    let ocr_result = run_ocr(captured);
+    match &ocr_result {
+        Ok(snapshot) => app_log::info(format!(
+            "屏幕 OCR 上下文已生成: chars={}, elapsed_ms={}, language={}, image={}x{}",
+            snapshot.text.chars().count(),
+            snapshot.elapsed_ms,
+            snapshot.selected_language,
+            snapshot.image_width,
+            snapshot.image_height
+        )),
+        Err(err) => app_log::warn(format!("屏幕 OCR 识别失败，已跳过: {}", err)),
+    }
+    let _ = ocr_tx.send(ocr_result);
+
+    if let Some(tx) = image_tx {
+        let encoded = run_encode(captured);
+        match &encoded {
+            Ok(image) => app_log::info(format!(
+                "屏幕截图已编码: mime={}, bytes={}, size={}x{}, source={}x{}, elapsed_ms={}",
+                image.mime_type,
+                image.bytes_len,
+                image.width,
+                image.height,
+                image.source_width,
+                image.source_height,
+                image.elapsed_ms
+            )),
+            Err(err) => app_log::warn(format!("屏幕截图编码失败，已跳过: {}", err)),
+        }
+        let _ = tx.send(encoded);
+    }
 }
 
 /// 延后解析的屏幕上下文（ASR 使用 OCR 文字；LLM 润色按设置使用压缩截图或 OCR 文字）。
 ///
 /// OCR 只影响首包 payload，不影响 WebSocket 握手，所以建连可以和 OCR 等待并行；
-/// 同一次截图并行跑 OCR 与图片编码，不增加 ASR 首包等待时间。
+/// 同一次截图先无争抢完成 OCR，随后在同一后台线程压缩图片，不增加 ASR 首包或停录粘贴等待。
 pub struct PendingScreenContext {
     ocr_receiver: Mutex<Option<ScreenContextReceiver>>,
     image_receiver: Mutex<Option<ScreenImageReceiver>>,
@@ -332,12 +353,12 @@ impl PendingScreenContext {
     /// 这里不做任何额外等待。大画幅截图的 OCR 与图片编码通常只花几百毫秒，
     /// 而润色在说完话之后才开始，无需阻塞等待。
     pub async fn resolve_for_post_edit(&self) -> PostEditScreenContext {
-        let ocr_text = self.resolve_ocr_for_post_edit().await;
         let image = self.resolve_image_for_post_edit();
+        let ocr_text = self.resolve_ocr_for_post_edit(image.is_some()).await;
         PostEditScreenContext { ocr_text, image }
     }
 
-    async fn resolve_ocr_for_post_edit(&self) -> Option<String> {
+    async fn resolve_ocr_for_post_edit(&self, has_screenshot: bool) -> Option<String> {
         if let Some(text) = self.resolve().await {
             return Some(text);
         }
@@ -346,10 +367,10 @@ impl PendingScreenContext {
                 let receiver = self.take_ocr_receiver()?;
                 match receiver.try_recv() {
                     Ok(Ok(snapshot)) if !snapshot.text.trim().is_empty() => {
-                        app_log::info(format!(
-                            "屏幕 OCR 迟到结果已用于润色参考: chars={}, elapsed_ms={}",
+                        app_log::info(late_ocr_post_edit_log_message(
+                            has_screenshot,
                             snapshot.text.chars().count(),
-                            snapshot.elapsed_ms
+                            snapshot.elapsed_ms,
                         ));
                         Some(snapshot.text)
                     }
@@ -406,6 +427,20 @@ impl PendingScreenContext {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take())
+    }
+}
+
+fn late_ocr_post_edit_log_message(has_screenshot: bool, chars: usize, elapsed_ms: u128) -> String {
+    if has_screenshot {
+        format!(
+            "屏幕 OCR 迟到结果已保留作文本兜底参考: chars={}, elapsed_ms={}",
+            chars, elapsed_ms
+        )
+    } else {
+        format!(
+            "屏幕 OCR 迟到结果已用于润色参考: chars={}, elapsed_ms={}",
+            chars, elapsed_ms
+        )
     }
 }
 
@@ -909,34 +944,51 @@ fn resize_bgra_box_filter_ref(
     let dst_width = next_width as usize;
     let dst_height = next_height as usize;
     let mut resized = vec![0u8; dst_width * dst_height * 4];
+    let src_row_bytes = src_width * 4;
 
-    for y in 0..dst_height {
-        let src_y0 = y * src_height / dst_height;
-        let src_y1 = (((y + 1) * src_height).div_ceil(dst_height)).min(src_height);
-        let src_y1 = src_y1.max(src_y0 + 1);
-        for x in 0..dst_width {
+    let x_ranges: Vec<(usize, usize)> = (0..dst_width)
+        .map(|x| {
             let src_x0 = x * src_width / dst_width;
-            let src_x1 = (((x + 1) * src_width).div_ceil(dst_width)).min(src_width);
-            let src_x1 = src_x1.max(src_x0 + 1);
+            let src_x1 = (((x + 1) * src_width).div_ceil(dst_width))
+                .min(src_width)
+                .max(src_x0 + 1);
+            (src_x0, src_x1)
+        })
+        .collect();
 
-            let mut channel_sums = [0u32; 4];
-            let mut sampled = 0u32;
+    for (y, dst_row) in resized.chunks_exact_mut(dst_width * 4).enumerate() {
+        let src_y0 = y * src_height / dst_height;
+        let src_y1 = (((y + 1) * src_height).div_ceil(dst_height))
+            .min(src_height)
+            .max(src_y0 + 1);
+        let y_count = (src_y1 - src_y0) as u32;
+
+        let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
+        for (&(src_x0, src_x1), dst_px) in x_ranges.iter().zip(dst_pixels) {
+            let mut sum_b = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_r = 0u32;
+            let mut sum_a = 0u32;
+            let row_start = src_x0 * 4;
+            let row_end = src_x1 * 4;
+
             for src_y in src_y0..src_y1 {
-                let row = src_y * src_width;
-                for src_x in src_x0..src_x1 {
-                    let src = (row + src_x) * 4;
-                    for (channel, sum) in channel_sums.iter_mut().enumerate() {
-                        *sum += image.pixels[src + channel] as u32;
-                    }
-                    sampled += 1;
+                let row_offset = src_y * src_row_bytes;
+                let span = &image.pixels[row_offset + row_start..row_offset + row_end];
+                let (src_pixels, _) = span.as_chunks::<4>();
+                for px in src_pixels {
+                    sum_b += px[0] as u32;
+                    sum_g += px[1] as u32;
+                    sum_r += px[2] as u32;
+                    sum_a += px[3] as u32;
                 }
             }
 
-            let dst = (y * dst_width + x) * 4;
-            let sampled = sampled.max(1);
-            for (channel, sum) in channel_sums.iter().enumerate() {
-                resized[dst + channel] = (sum / sampled) as u8;
-            }
+            let sampled = (y_count * (src_x1 - src_x0) as u32).max(1);
+            dst_px[0] = (sum_b / sampled) as u8;
+            dst_px[1] = (sum_g / sampled) as u8;
+            dst_px[2] = (sum_r / sampled) as u8;
+            dst_px[3] = (sum_a / sampled) as u8;
         }
     }
 
@@ -994,42 +1046,126 @@ fn capture_context_bitmap(config: &ScreenContextConfig) -> Result<CapturedImage,
     }
 }
 
+fn intersect_rect(a: RECT, b: RECT) -> Option<RECT> {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if right > left && bottom > top {
+        Some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+fn clamp_window_rect(
+    window_rect: RECT,
+    is_zoomed: bool,
+    monitor_rect: Option<RECT>,
+    virtual_screen: Option<RECT>,
+) -> Option<RECT> {
+    if window_rect.right <= window_rect.left || window_rect.bottom <= window_rect.top {
+        return None;
+    }
+    let bounds = if is_zoomed {
+        monitor_rect.or(virtual_screen)
+    } else {
+        virtual_screen
+    };
+    match bounds {
+        Some(bounds) => intersect_rect(window_rect, bounds),
+        None => Some(window_rect),
+    }
+}
+
+unsafe fn monitor_rect_from_handle(monitor: HMONITOR) -> Option<RECT> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        Some(info.rcMonitor)
+    } else {
+        None
+    }
+}
+
+unsafe fn virtual_screen_rect() -> Option<RECT> {
+    let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if width > 0 && height > 0 {
+        Some(RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        })
+    } else {
+        None
+    }
+}
+
+unsafe fn cursor_fallback_monitor() -> HMONITOR {
+    let mut cursor = POINT::default();
+    let point = if GetCursorPos(&mut cursor).is_ok() {
+        cursor
+    } else {
+        POINT { x: 0, y: 0 }
+    };
+    MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+}
+
 fn capture_current_monitor_bitmap() -> Result<CapturedImage, String> {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() {
-            return Err("未找到当前前台窗口，无法定位当前显示器。".to_string());
-        }
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_invalid() {
-            return Err("未找到当前显示器。".to_string());
-        }
-        let mut info = MONITORINFO {
-            cbSize: mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
+        let monitor = if !hwnd.is_invalid() {
+            let from_window = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if from_window.is_invalid() {
+                cursor_fallback_monitor()
+            } else {
+                from_window
+            }
+        } else {
+            cursor_fallback_monitor()
         };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return Err("读取当前显示器区域失败。".to_string());
-        }
-        capture_rect_bitmap(info.rcMonitor, "当前显示器")
+        let rect = monitor_rect_from_handle(monitor)
+            .ok_or_else(|| "读取当前显示器区域失败。".to_string())?;
+        capture_rect_bitmap(rect, "当前显示器")
     }
 }
 
 fn capture_foreground_window_bitmap() -> Result<CapturedImage, String> {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.is_invalid() {
-            return Err("未找到当前前台窗口。".to_string());
+        if hwnd.is_invalid() || IsIconic(hwnd).as_bool() {
+            return capture_current_monitor_bitmap();
         }
         let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).map_err(|err| windows_error("读取当前窗口区域失败", err))?;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        if width <= 0 || height <= 0 {
-            return Err("当前窗口区域无效。".to_string());
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return capture_current_monitor_bitmap();
         }
+        let is_zoomed = IsZoomed(hwnd).as_bool();
+        let monitor_rect = if is_zoomed {
+            monitor_rect_from_handle(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+        } else {
+            None
+        };
+        let virtual_screen = virtual_screen_rect();
+        let Some(clamped) = clamp_window_rect(rect, is_zoomed, monitor_rect, virtual_screen) else {
+            return capture_current_monitor_bitmap();
+        };
 
-        capture_rect_bitmap(rect, "当前窗口")
+        capture_rect_bitmap(clamped, "当前窗口")
     }
 }
 
@@ -1576,5 +1712,229 @@ mod tests {
             super::screenshot_encode_warning_code("创建 JPEG 编码器失败"),
             super::WARNING_SCREEN_SCREENSHOT_ENCODE_FAILED
         );
+    }
+
+    fn naive_resize_bgra_box_filter(
+        image: &CapturedImage,
+        next_width: i32,
+        next_height: i32,
+    ) -> CapturedImage {
+        let src_width = image.width as usize;
+        let src_height = image.height as usize;
+        let dst_width = next_width as usize;
+        let dst_height = next_height as usize;
+        let mut resized = vec![0u8; dst_width * dst_height * 4];
+
+        for y in 0..dst_height {
+            let src_y0 = y * src_height / dst_height;
+            let src_y1 = (((y + 1) * src_height).div_ceil(dst_height))
+                .min(src_height)
+                .max(src_y0 + 1);
+            for x in 0..dst_width {
+                let src_x0 = x * src_width / dst_width;
+                let src_x1 = (((x + 1) * src_width).div_ceil(dst_width))
+                    .min(src_width)
+                    .max(src_x0 + 1);
+                let mut channel_sums = [0u32; 4];
+                let mut sampled = 0u32;
+                for src_y in src_y0..src_y1 {
+                    let row = src_y * src_width;
+                    for src_x in src_x0..src_x1 {
+                        let src = (row + src_x) * 4;
+                        for (channel, sum) in channel_sums.iter_mut().enumerate() {
+                            *sum += image.pixels[src + channel] as u32;
+                        }
+                        sampled += 1;
+                    }
+                }
+                let dst = (y * dst_width + x) * 4;
+                let sampled = sampled.max(1);
+                for (channel, sum) in channel_sums.iter().enumerate() {
+                    resized[dst + channel] = (*sum / sampled) as u8;
+                }
+            }
+        }
+        CapturedImage {
+            pixels: resized,
+            width: next_width,
+            height: next_height,
+        }
+    }
+
+    #[test]
+    fn resize_bgra_box_filter_matches_naive_reference_across_non_divisible_dimensions() {
+        for (src_w, src_h, dst_w, dst_h) in [
+            (17, 13, 7, 5),
+            (101, 73, 37, 29),
+            (386, 210, 160, 87),
+            (5, 3, 2, 1),
+        ] {
+            let mut pixels = vec![0u8; src_w * src_h * 4];
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    let idx = (y * src_w + x) * 4;
+                    pixels[idx] = ((x * 29 + y * 17 + 7) % 256) as u8;
+                    pixels[idx + 1] = ((x * 13 + y * 31 + 19) % 256) as u8;
+                    pixels[idx + 2] = ((x * 43 + y * 11 + 3) % 256) as u8;
+                    pixels[idx + 3] = ((x * 7 + y * 5 + 250) % 256) as u8;
+                }
+            }
+            let image = CapturedImage {
+                pixels,
+                width: src_w as i32,
+                height: src_h as i32,
+            };
+            let optimized = resize_bgra_box_filter_ref(&image, dst_w, dst_h);
+            let reference = naive_resize_bgra_box_filter(&image, dst_w, dst_h);
+            assert_eq!(optimized.width, reference.width);
+            assert_eq!(optimized.height, reference.height);
+            assert_eq!(
+                optimized.pixels, reference.pixels,
+                "mismatch for {src_w}x{src_h} -> {dst_w}x{dst_h}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_pipeline_runs_ocr_before_screenshot_encode_and_keeps_encode_on_ocr_error() {
+        let dummy = CapturedImage {
+            pixels: vec![0; 4],
+            width: 1,
+            height: 1,
+        };
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (ocr_tx, ocr_rx) = mpsc::channel();
+        let (img_tx, img_rx) = mpsc::channel();
+
+        let order_ocr = Arc::clone(&order);
+        let order_encode = Arc::clone(&order);
+        run_capture_pipeline(
+            &dummy,
+            ocr_tx,
+            Some(img_tx),
+            move |_| {
+                order_ocr.lock().unwrap().push("ocr_start");
+                order_ocr.lock().unwrap().push("ocr_done");
+                Err("OCR unavailable".to_string())
+            },
+            move |_| {
+                order_encode.lock().unwrap().push("encode_start");
+                Ok(EncodedScreenImage {
+                    mime_type: "image/jpeg".to_string(),
+                    data_base64: "AAAA".to_string(),
+                    bytes_len: 3,
+                    width: 1,
+                    height: 1,
+                    source_width: 1,
+                    source_height: 1,
+                    elapsed_ms: 5,
+                })
+            },
+        );
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["ocr_start", "ocr_done", "encode_start"]
+        );
+        assert!(ocr_rx.try_recv().unwrap().is_err());
+        assert!(img_rx.try_recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn late_ocr_log_message_distinguishes_screenshot_fallback_from_ocr_polish() {
+        let with_screenshot = late_ocr_post_edit_log_message(true, 120, 580);
+        assert!(with_screenshot.contains("兜底"));
+        assert!(!with_screenshot.contains("已用于润色参考"));
+        assert!(with_screenshot.contains("chars=120"));
+        assert!(with_screenshot.contains("elapsed_ms=580"));
+
+        let ocr_only = late_ocr_post_edit_log_message(false, 120, 580);
+        assert!(ocr_only.contains("屏幕 OCR 迟到结果已用于润色参考"));
+    }
+
+    #[test]
+    fn clamp_window_rect_handles_maximized_normal_spanning_and_offscreen_windows() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let virtual_screen = RECT {
+            left: -1920,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+
+        // 最大化窗口带有 8px DWM 隐形边框溢出到相邻屏幕，应裁剪到当前显示器。
+        let zoomed = RECT {
+            left: -8,
+            top: -8,
+            right: 3848,
+            bottom: 2168,
+        };
+        let clamped_zoomed =
+            clamp_window_rect(zoomed, true, Some(monitor), Some(virtual_screen)).unwrap();
+        assert_eq!(
+            (
+                clamped_zoomed.left,
+                clamped_zoomed.top,
+                clamped_zoomed.right,
+                clamped_zoomed.bottom
+            ),
+            (0, 0, 3840, 2160)
+        );
+
+        // 普通窗口部分移出右边界时，裁剪掉屏外黑边；跨双屏可见部分完整保留。
+        let partial_offscreen = RECT {
+            left: 3400,
+            top: 100,
+            right: 4600,
+            bottom: 900,
+        };
+        let clamped_normal = clamp_window_rect(
+            partial_offscreen,
+            false,
+            Some(monitor),
+            Some(virtual_screen),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                clamped_normal.left,
+                clamped_normal.top,
+                clamped_normal.right,
+                clamped_normal.bottom
+            ),
+            (3400, 100, 3840, 900)
+        );
+
+        let spanning = RECT {
+            left: -500,
+            top: 100,
+            right: 500,
+            bottom: 900,
+        };
+        let clamped_spanning =
+            clamp_window_rect(spanning, false, Some(monitor), Some(virtual_screen)).unwrap();
+        assert_eq!(
+            (
+                clamped_spanning.left,
+                clamped_spanning.top,
+                clamped_spanning.right,
+                clamped_spanning.bottom
+            ),
+            (-500, 100, 500, 900)
+        );
+
+        // 最小化/完全在屏外坐标（如 -32000）应返回 None 以回退显示器截图。
+        let offscreen = RECT {
+            left: -32000,
+            top: -32000,
+            right: -31800,
+            bottom: -31900,
+        };
+        assert!(clamp_window_rect(offscreen, false, Some(monitor), Some(virtual_screen)).is_none());
     }
 }

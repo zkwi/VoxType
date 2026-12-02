@@ -302,7 +302,13 @@
   <section class="settings-group">
     <div class="settings-group-heading"><h3>{t("contextGroupTitle")}</h3></div>
     <div id="settings-screen-context" class="form-panel">
-      <div class="section-heading"><h3>{t("screenContextTitle")}</h3><p>{t("screenContextDescription")}</p></div>
+      <div class="section-heading">
+        <div class="section-heading-copy">
+          <h3>{t("screenContextTitle")}</h3>
+          <p>{t("screenContextDescription")}</p>
+          <SettingTags tags={[t("tagOptional"), t("tagPrivacySensitive"), t("tagSentToService")]} />
+        </div>
+      </div>
       <div class="toggle-grid">
         <label class="check">
           <input type="checkbox" bind:checked={config.screen_context.enabled} />
@@ -358,9 +364,17 @@
       >
         <label class:field-invalid={Boolean(fieldError("screen_context.max_chars"))}>
           <span>{t("screenContextMaxChars")}</span>
-          <input type="number" min="100" max="4000" step="1" data-config-field="screen_context.max_chars"
-            aria-invalid={Boolean(fieldError("screen_context.max_chars"))} bind:value={config.screen_context.max_chars} />
-          {#if fieldError("screen_context.max_chars")}<small class="field-error">{fieldError("screen_context.max_chars")}</small>{/if}
+          <input
+            type="number"
+            min="100"
+            max="4000"
+            step="1"
+            data-config-field="screen_context.max_chars"
+            aria-invalid={Boolean(fieldError("screen_context.max_chars"))}
+            aria-describedby={fieldError("screen_context.max_chars") ? "setting-screen-context-max-chars-error" : undefined}
+            bind:value={config.screen_context.max_chars}
+          />
+          {#if fieldError("screen_context.max_chars")}<small id="setting-screen-context-max-chars-error" class="field-error">{fieldError("screen_context.max_chars")}</small>{/if}
         </label>
       </AdvancedSettings>
       <ActionPanel
@@ -486,8 +500,13 @@
         </label>
         <label class:field-invalid={Boolean(fieldError("llm_post_edit.user_prompt_template"))}>
           <span>{t("userPromptTemplate")}</span>
-          <textarea data-config-field="llm_post_edit.user_prompt_template" aria-invalid={Boolean(fieldError("llm_post_edit.user_prompt_template"))} bind:value={config.llm_post_edit.user_prompt_template}></textarea>
-          {#if fieldError("llm_post_edit.user_prompt_template")}<small class="field-error">{fieldError("llm_post_edit.user_prompt_template")}</small>{/if}
+          <textarea
+            data-config-field="llm_post_edit.user_prompt_template"
+            aria-invalid={Boolean(fieldError("llm_post_edit.user_prompt_template"))}
+            aria-describedby={fieldError("llm_post_edit.user_prompt_template") ? "setting-llm-user-prompt-template-error" : undefined}
+            bind:value={config.llm_post_edit.user_prompt_template}
+          ></textarea>
+          {#if fieldError("llm_post_edit.user_prompt_template")}<small id="setting-llm-user-prompt-template-error" class="field-error">{fieldError("llm_post_edit.user_prompt_template")}</small>{/if}
         </label>
         {#if promptBudgetHasError}
           <div class="inline-warning">

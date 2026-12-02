@@ -17,6 +17,10 @@ const SENSITIVE_KEYS: &[&str] = &[
     "access_key",
     "app_key",
     "api_key",
+    "x-api-access-key",
+    "x-api-app-key",
+    "x-api-key",
+    "api-key",
     "authorization",
     "bearer",
     "client_secret",
@@ -455,6 +459,19 @@ mod tests {
 
         assert!(!message.contains("abcdef0123456789"));
         assert!(message.contains(super::REDACTED));
+    }
+
+    #[test]
+    fn redacts_hyphenated_api_key_headers() {
+        let message = sanitize_message(
+            "headers: X-Api-Key: doubao_secret_1, X-Api-App-Key: app_secret_2, X-Api-Access-Key: access_secret_3, api-key=\"header_secret_4\"",
+        );
+
+        assert!(!message.contains("doubao_secret_1"));
+        assert!(!message.contains("app_secret_2"));
+        assert!(!message.contains("access_secret_3"));
+        assert!(!message.contains("header_secret_4"));
+        assert!(message.matches(super::REDACTED).count() >= 4);
     }
 
     #[test]

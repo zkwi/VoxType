@@ -130,6 +130,7 @@ pub async fn polish(
             model
         ));
     }
+    let polish_started_at = Instant::now();
     app_log::info(format!(
         "LLM polish started: model={}, chars={}, trigger_units={}, strategy={}, max_tokens={}, screen_ref={}",
         model,
@@ -142,10 +143,25 @@ pub async fn polish(
         screen_ref_label
     ));
 
+    let timeout = Duration::from_secs_f64(settings.timeout_seconds.max(1.0));
+    let client = match build_client(timeout) {
+        Ok(client) => client,
+        Err(err) => {
+            let warning = friendly_llm_error(&format!("创建 LLM 客户端失败: {}", err));
+            app_log::warn(format!(
+                "LLM polish failed, original text kept: elapsed_ms={}, {}",
+                elapsed_millis(polish_started_at),
+                warning
+            ));
+            return with_warning(text, &warning);
+        }
+    };
+
     if use_screenshot {
         let image_data_url = screen_context.image.as_ref().map(|image| image.data_url());
         let user_prompt = build_polish_user_prompt(config, text, None, true);
         match execute_polish_with_headroom_retry(
+            &client,
             config,
             base_url,
             api_key,
@@ -157,6 +173,7 @@ pub async fn polish(
             needs_reasoning_headroom,
             input_chars,
             max_tokens,
+            polish_started_at,
         )
         .await
         {
@@ -169,6 +186,7 @@ pub async fn polish(
                 ));
                 let fallback_prompt = build_polish_user_prompt(config, text, ocr_text, false);
                 return match execute_polish_with_headroom_retry(
+                    &client,
                     config,
                     base_url,
                     api_key,
@@ -180,6 +198,7 @@ pub async fn polish(
                     needs_reasoning_headroom,
                     input_chars,
                     max_tokens,
+                    polish_started_at,
                 )
                 .await
                 {
@@ -193,7 +212,8 @@ pub async fn polish(
                     Err(fallback_err) => {
                         let warning = friendly_llm_error(&fallback_err);
                         app_log::warn(format!(
-                            "LLM polish OCR fallback failed, original text kept: {}",
+                            "LLM polish OCR fallback failed, original text kept: elapsed_ms={}, {}",
+                            elapsed_millis(polish_started_at),
                             warning
                         ));
                         with_warning(text, &warning)
@@ -203,7 +223,8 @@ pub async fn polish(
             Err(err) => {
                 let warning = friendly_llm_error(&err);
                 app_log::warn(format!(
-                    "LLM polish failed, original text kept: {}",
+                    "LLM polish failed, original text kept: elapsed_ms={}, {}",
+                    elapsed_millis(polish_started_at),
                     warning
                 ));
                 return with_warning(text, &warning);
@@ -213,6 +234,7 @@ pub async fn polish(
 
     let user_prompt = build_polish_user_prompt(config, text, ocr_text, false);
     match execute_polish_with_headroom_retry(
+        &client,
         config,
         base_url,
         api_key,
@@ -224,6 +246,7 @@ pub async fn polish(
         needs_reasoning_headroom,
         input_chars,
         max_tokens,
+        polish_started_at,
     )
     .await
     {
@@ -231,7 +254,8 @@ pub async fn polish(
         Err(err) => {
             let warning = friendly_llm_error(&err);
             app_log::warn(format!(
-                "LLM polish failed, original text kept: {}",
+                "LLM polish failed, original text kept: elapsed_ms={}, {}",
+                elapsed_millis(polish_started_at),
                 warning
             ));
             with_warning(text, &warning)
@@ -241,6 +265,7 @@ pub async fn polish(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_polish_with_headroom_retry(
+    client: &reqwest::Client,
     config: &AppConfig,
     base_url: &str,
     api_key: &str,
@@ -252,8 +277,10 @@ async fn execute_polish_with_headroom_retry(
     needs_reasoning_headroom: bool,
     input_chars: usize,
     max_tokens: Option<u32>,
+    started_at: Instant,
 ) -> Result<PolishOutcome, String> {
     let chat_result = call_openai_compatible(
+        client,
         config,
         base_url,
         api_key,
@@ -286,6 +313,7 @@ async fn execute_polish_with_headroom_retry(
                 model, effective_strategy, retry_max_tokens
             ));
             let retry_result = call_openai_compatible(
+                client,
                 config,
                 base_url,
                 api_key,
@@ -300,6 +328,7 @@ async fn execute_polish_with_headroom_retry(
                 original_text,
                 &retry_result.value,
                 retry_max_tokens,
+                elapsed_millis(started_at),
             ));
         }
     }
@@ -307,6 +336,7 @@ async fn execute_polish_with_headroom_retry(
         original_text,
         &chat_result.value,
         max_tokens,
+        elapsed_millis(started_at),
     ))
 }
 
@@ -919,6 +949,7 @@ pub(crate) fn unusable_polish_fallback(text: &str) -> PolishOutcome {
 
 #[allow(clippy::too_many_arguments)]
 async fn call_openai_compatible(
+    client: &reqwest::Client,
     config: &AppConfig,
     base_url: &str,
     api_key: &str,
@@ -928,8 +959,6 @@ async fn call_openai_compatible(
     thinking_strategy: &str,
     max_tokens: Option<u32>,
 ) -> Result<ChatJsonResult, String> {
-    let timeout = Duration::from_secs_f64(config.llm_post_edit.timeout_seconds.max(1.0));
-    let client = build_client(timeout).map_err(|err| format!("创建 LLM 客户端失败: {}", err))?;
     let body = chat_body_with_image(
         model,
         &system_prompt_for_request(config),
@@ -940,10 +969,15 @@ async fn call_openai_compatible(
         thinking_strategy,
         max_tokens,
     );
-    send_chat_with_thinking_fallback(&client, base_url, api_key, &body, "解析 LLM 响应失败").await
+    send_chat_with_thinking_fallback(client, base_url, api_key, &body, "解析 LLM 响应失败").await
 }
 
-fn guard_polished_text(original: &str, response: &Value, max_tokens: Option<u32>) -> PolishOutcome {
+fn guard_polished_text(
+    original: &str,
+    response: &Value,
+    max_tokens: Option<u32>,
+    elapsed_ms: u64,
+) -> PolishOutcome {
     let output = extract_message_content(response);
     let input_chars = original.chars().filter(|ch| !ch.is_whitespace()).count();
     let polished = strip_added_fence(original, &output);
@@ -958,12 +992,17 @@ fn guard_polished_text(original: &str, response: &Value, max_tokens: Option<u32>
             "LLM_POLISH_TOO_SHORT",
             "大模型润色结果明显缩短，已保留完整识别原文。",
         ))
+    } else if input_chars >= 30 && output_chars > input_chars * 2 + 60 {
+        Some((
+            "LLM_POLISH_TOO_LONG",
+            "大模型润色结果明显过长，已保留完整识别原文。",
+        ))
     } else {
         None
     };
     if let Some((code, warning)) = fallback {
         app_log::warn(format!(
-            "LLM polish output rejected: {code}, input_chars={input_chars}, output_chars={output_chars}, max_tokens={max_tokens:?}"
+            "LLM polish output rejected: {code}, input_chars={input_chars}, output_chars={output_chars}, max_tokens={max_tokens:?}, elapsed_ms={elapsed_ms}"
         ));
         return PolishOutcome {
             warning_code: Some(code),
@@ -971,10 +1010,14 @@ fn guard_polished_text(original: &str, response: &Value, max_tokens: Option<u32>
         };
     }
     if polished.is_empty() {
-        app_log::warn("LLM polish returned empty content, original text kept");
+        app_log::warn(format!(
+            "LLM polish returned empty content, original text kept: elapsed_ms={elapsed_ms}"
+        ));
         return with_warning(original, "大模型润色返回空内容，已使用原始识别文本。");
     }
-    app_log::info(format!("LLM polish finished: output_chars={output_chars}"));
+    app_log::info(format!(
+        "LLM polish finished: output_chars={output_chars}, elapsed_ms={elapsed_ms}"
+    ));
     unchanged(polished)
 }
 
@@ -1025,7 +1068,10 @@ fn polish_max_tokens_for_input(input_chars: usize) -> u32 {
         0..=160 => 288,
         161..=400 => 640,
         401..=900 => 1_280,
-        _ => 2_048,
+        _ => u32::try_from(input_chars)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(2)
+            .clamp(2_048, 4_096),
     }
 }
 
@@ -1155,9 +1201,21 @@ fn friendly_llm_error(error: &str) -> String {
     {
         "大模型 API Key 或权限校验失败，已使用原始识别文本。请检查 API Key、Base URL 和模型名称。"
             .to_string()
+    } else if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("ratelimit")
+        || lower.contains("quota")
+        || lower.contains("insufficient_quota")
+    {
+        "大模型服务限流或额度不足，已使用原始识别文本。请稍后重试，或检查账号额度与限流配置。"
+            .to_string()
     } else if lower.contains("timeout")
         || lower.contains("timed out")
-        || lower.contains("dns")
+        || lower.contains("deadline has elapsed")
+    {
+        "大模型润色请求超时，已使用原始识别文本。可能是模型响应较慢或网络拥堵，可在设置中适当调大超时时间或改用更快的模型。"
+            .to_string()
+    } else if lower.contains("dns")
         || lower.contains("connection")
         || lower.contains("connect")
         || lower.contains("proxy")
@@ -1258,6 +1316,16 @@ mod tests {
     #[test]
     fn explains_common_llm_failures() {
         assert!(friendly_llm_error("401 invalid_api_key").contains("API Key"));
+        let rate_limit_msg = friendly_llm_error("429 Too Many Requests");
+        assert!(rate_limit_msg.contains("限流") && rate_limit_msg.contains("原始识别文本"));
+        assert!(friendly_llm_error("insufficient_quota").contains("额度"));
+        let timeout_msg = friendly_llm_error("operation timed out");
+        assert!(
+            timeout_msg.contains("超时")
+                && timeout_msg.contains("超时时间")
+                && !timeout_msg.contains("timeout_seconds")
+        );
+        assert!(friendly_llm_error("deadline has elapsed").contains("超时"));
         assert!(friendly_llm_error("dns lookup failed").contains("网络"));
         assert!(friendly_llm_error("model not found").contains("模型名称"));
         assert!(friendly_llm_test_error("403 forbidden").starts_with("LLM_TEST_AUTH_FAILED:"));
@@ -1398,6 +1466,8 @@ mod tests {
         assert_eq!(polish_max_tokens_for_input(161), 640);
         assert_eq!(polish_max_tokens_for_input(401), 1_280);
         assert_eq!(polish_max_tokens_for_input(901), 2_048);
+        assert_eq!(polish_max_tokens_for_input(1_500), 3_000);
+        assert_eq!(polish_max_tokens_for_input(2_500), 4_096);
     }
 
     #[test]
@@ -1440,21 +1510,37 @@ mod tests {
     fn rejected_polish_preserves_the_complete_original() {
         let original = "甲".repeat(60);
         for (reason, output, code) in [
-            ("length", "部分内容", "LLM_POLISH_TRUNCATED"),
-            ("max_tokens", "", "LLM_POLISH_TRUNCATED"),
-            ("stop", "内容太短", "LLM_POLISH_TOO_SHORT"),
+            ("length", "部分内容".to_string(), "LLM_POLISH_TRUNCATED"),
+            ("max_tokens", String::new(), "LLM_POLISH_TRUNCATED"),
+            ("stop", "内容太短".to_string(), "LLM_POLISH_TOO_SHORT"),
+            ("stop", "丙".repeat(181), "LLM_POLISH_TOO_LONG"),
         ] {
             let response =
                 json!({"choices":[{"finish_reason":reason,"message":{"content":output}}]});
-            let outcome = super::guard_polished_text(&original, &response, Some(288));
+            let outcome = super::guard_polished_text(&original, &response, Some(288), 42);
             assert_eq!(outcome.text, original);
             assert_eq!(outcome.warning_code, Some(code));
             assert!(outcome.warning.is_some());
         }
+        // 边界内（180 == 60*2+60）及短句（<30 字）仍允许正常润色。
+        let boundary = "丁".repeat(180);
+        let boundary_resp =
+            json!({"choices":[{"finish_reason":"stop","message":{"content":boundary}}]});
+        assert_eq!(
+            super::guard_polished_text(&original, &boundary_resp, None, 10).text,
+            boundary
+        );
+        let short_original = "甲".repeat(29);
+        let short_resp =
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"戊".repeat(150)}}]});
+        assert_eq!(
+            super::guard_polished_text(&short_original, &short_resp, None, 10).text,
+            "戊".repeat(150)
+        );
         let response =
             json!({"choices":[{"finish_reason":"stop","message":{"content":"乙".repeat(15)}}]});
         assert_eq!(
-            super::guard_polished_text(&original, &response, None).text,
+            super::guard_polished_text(&original, &response, None, 10).text,
             "乙".repeat(15)
         );
     }

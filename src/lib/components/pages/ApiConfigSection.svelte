@@ -372,7 +372,7 @@
           {#if config.asr.provider === ASR_PROVIDER_ALIYUN_FUN}
             <label class:field-invalid={Boolean(fieldError("aliyun_asr.region"))}>
               <span>{t("aliyunRegion")}</span>
-              <select bind:value={config.aliyun_asr.region}>
+              <select data-config-field="aliyun_asr.region" aria-invalid={Boolean(fieldError("aliyun_asr.region"))} bind:value={config.aliyun_asr.region}>
                 {#each aliyunRegionOptions as option}
                   <option value={option.value}>{t(option.labelKey)}</option>
                 {/each}
@@ -387,13 +387,13 @@
             </label>
             <label class:field-invalid={Boolean(fieldError("aliyun_asr.websocket_url"))}>
               <span>{t("aliyunWebsocketUrl")}</span>
-              <input autocomplete="off" bind:value={config.aliyun_asr.websocket_url} />
+              <input data-config-field="aliyun_asr.websocket_url" aria-invalid={Boolean(fieldError("aliyun_asr.websocket_url"))} autocomplete="off" bind:value={config.aliyun_asr.websocket_url} />
               {#if fieldError("aliyun_asr.websocket_url")}<small class="field-error">{fieldError("aliyun_asr.websocket_url")}</small>{/if}
               <small class="field-hint">{t("aliyunWebsocketUrlHint")}</small>
             </label>
             <label class:field-invalid={Boolean(fieldError("aliyun_asr.language_hint"))}>
               <span>{t("aliyunInputLanguage")}</span>
-              <select bind:value={config.aliyun_asr.language_hint}>
+              <select data-config-field="aliyun_asr.language_hint" aria-invalid={Boolean(fieldError("aliyun_asr.language_hint"))} bind:value={config.aliyun_asr.language_hint}>
                 {#each aliyunLanguageOptions as option}
                   <option value={option.value}>{t(option.labelKey)}</option>
                 {/each}
@@ -418,7 +418,7 @@
             {/if}
             <label class:field-invalid={Boolean(fieldError("request.language"))}>
               <span>{t("asrInputLanguage")}</span>
-              <select bind:value={config.request.language}>
+              <select data-config-field="request.language" aria-invalid={Boolean(fieldError("request.language"))} bind:value={config.request.language}>
                 {#each asrLanguageOptions as option}
                   <option value={option.value}>{t(option.labelKey)}</option>
                 {/each}
@@ -448,12 +448,6 @@
         <span>{llmApiStatusText}</span>
         <small>{t("llmApiOptionalUses")}</small>
       </div>
-      {#if llmTestStatusText}
-        <div class:testing={testingLlm} class="llm-test-status" aria-live="polite">
-          <ShieldCheck size={16} />
-          <span>{llmTestStatusText}</span>
-        </div>
-      {/if}
       <label class="check">
         <input
           type="checkbox"
@@ -474,7 +468,7 @@
         </div>
         <div class="polish-preset-actions" role="group" aria-label={t("polishPresetTitle")}>
           {#each polishPresets as preset (preset.label)}
-            <button class="test-button" type="button" aria-pressed={activePolishPreset === preset} onclick={() => applyPolishPreset(preset)}>
+            <button class="polish-preset-button" type="button" aria-pressed={activePolishPreset === preset} onclick={() => applyPolishPreset(preset)}>
               {t(preset.label)}
             </button>
           {/each}
@@ -593,6 +587,8 @@
             <label class:field-invalid={Boolean(fieldError("llm_post_edit.thinking_strategy"))}>
               <span>{t("llmThinkingStrategy")}</span>
               <select
+                data-config-field="llm_post_edit.thinking_strategy"
+                aria-invalid={Boolean(fieldError("llm_post_edit.thinking_strategy"))}
                 bind:value={config.llm_post_edit.thinking_strategy}
                 onchange={(event) =>
                   onLlmThinkingStrategyChange?.((event.currentTarget as HTMLSelectElement).value)}
@@ -606,9 +602,17 @@
             </label>
           </div>
         </AdvancedSettings>
-        <button class="test-button" type="button" onclick={onTestLlmConfig} disabled={testingLlm}>
-          <ShieldCheck size={16} />{testingLlm ? t("testingLlmConnection") : t("testLlmConnection")}
-        </button>
+        <div class="llm-test-actions">
+          <button class="test-button" type="button" onclick={onTestLlmConfig} disabled={testingLlm}>
+            <ShieldCheck size={16} />{testingLlm ? t("testingLlmConnection") : t("testLlmConnection")}
+          </button>
+          {#if llmTestStatusText}
+            <div class:testing={testingLlm} class="llm-test-status" aria-live="polite">
+              <ShieldCheck size={16} />
+              <span>{llmTestStatusText}</span>
+            </div>
+          {/if}
+        </div>
       </div>
     </div>
   </section>
@@ -636,10 +640,32 @@
     color: var(--text-secondary);
   }
 
-  .polish-preset-actions button[aria-pressed="true"] {
+  .polish-preset-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 34px;
+    padding: 0 12px;
+    color: var(--text-main);
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 700;
+    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .polish-preset-button:hover {
     color: var(--primary);
+    border-color: rgba(47, 128, 237, 0.45);
+    background: #f8fbff;
+  }
+
+  .polish-preset-button[aria-pressed="true"] {
+    color: #ffffff;
     border-color: var(--primary);
-    background: #eaf3ff;
+    background: var(--primary);
+    box-shadow: 0 6px 14px rgba(47, 128, 237, 0.22);
   }
 
   .llm-screen-context-banner {
@@ -695,12 +721,19 @@
     overflow-wrap: anywhere;
   }
 
+  .llm-test-actions {
+    display: grid;
+    gap: 10px;
+    justify-items: start;
+  }
+
   .llm-test-status {
     display: grid;
     grid-template-columns: 18px minmax(0, 1fr);
     align-items: start;
     gap: 8px;
-    margin: 8px 0 0;
+    width: 100%;
+    margin: 0;
     padding: 9px 11px;
     color: var(--text-main);
     background: #f8fbff;
@@ -731,6 +764,7 @@
   }
 
   .llm-test-summary {
+    grid-column: 1 / -1;
     display: grid;
     align-self: stretch;
     gap: 12px;

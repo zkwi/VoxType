@@ -61,6 +61,8 @@
     actionLabel={app.actionNoticeActionLabel}
     actionBusyLabel={app.actionNoticeActionBusyLabel}
     actionBusy={app.actionNoticeActionBusy}
+    actionIcon={app.actionNoticeActionIcon}
+    actionTone={app.actionNoticeActionTone}
     onAction={app.runActionNoticeAction}
     closeLabel={app.actionNoticeCloseLabel}
     onClose={app.closeActionNotice}
@@ -72,9 +74,11 @@
     gotItLabel={app.closePromptGotItLabel}
     dontShowAgainLabel={app.closePromptDontShowAgainLabel}
     exitLabel={app.closePromptExitLabel}
+    cancelLabel={app.closePromptCancelLabel}
     onConfirm={app.confirmClosePrompt}
     onDontShowAgain={app.closeWindowWithoutFuturePrompt}
     onExit={app.exitFromClosePrompt}
+    onCancel={app.cancelClosePrompt}
   />
   <SaveFailureDialog
     visible={app.saveFailurePromptVisible}
