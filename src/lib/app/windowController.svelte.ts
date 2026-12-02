@@ -61,6 +61,10 @@ export function createWindowController(options: WindowControllerOptions) {
     await hideToTray(closePromptFirstTime && closePromptBehavior === "close_to_tray");
   }
 
+  function cancelClosePrompt() {
+    closePromptVisible = false;
+  }
+
   async function hideToTray(markSeen: boolean) {
     closePromptVisible = false;
     if (markSeen) {
@@ -132,6 +136,8 @@ export function createWindowController(options: WindowControllerOptions) {
 
   return {
     get closePromptVisible() { return closePromptVisible; },
+    get closePromptFirstTime() { return closePromptFirstTime; },
+    get closePromptBehavior() { return closePromptBehavior; },
     get saveFailurePromptVisible() { return saveFailurePromptVisible; },
     showClosePrompt,
     showSaveFailurePrompt,
@@ -140,6 +146,7 @@ export function createWindowController(options: WindowControllerOptions) {
     requestClose,
     hideToTrayFromTitlebar,
     confirmClosePrompt,
+    cancelClosePrompt,
     closeWithoutFuturePrompt,
     exitFromPrompt,
     retrySaveAndContinue,

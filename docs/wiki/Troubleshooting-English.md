@@ -139,6 +139,7 @@ Suggestions:
 
 - Plain text and common rich text are usually more stable.
 - Large clipboard content may hit the snapshot size limit.
+- If you copy new content (`Ctrl+C`) or quickly start another dictation before the restore delay completes, VoxType detects the clipboard change and skips restoring the stale snapshot so your newer content is never overwritten.
 - When the previous clipboard cannot be restored at all, VoxType shows a notice and keeps the recognized text available. When only some formats could not be backed up, it stays quiet and only writes a log entry.
 - If you often handle large images, tables, or file lists, temporarily disable clipboard restore or use clipboard-only output.
 
@@ -173,7 +174,7 @@ Notes:
 Try:
 
 - `qwen3.7-max-preview` and `qwen3.7-max-2026-05-17` are thinking-only and cannot be switched off. Use `qwen3.7-max`, `qwen3.7-max-2026-05-20`, or `qwen3.7-max-2026-06-08` instead.
-- After changing Base URL, API Key, model, or the thinking toggle, wait for the automatic adapter test after auto-save; if polishing is still slow, rerun the LLM test manually in Speech & Polishing and keep thinking disabled.
+- After changing Base URL, API Key, or model, wait for the automatic adapter test after auto-save; if you manually switched Thinking adapter or polishing is still slow, rerun the LLM test manually in Speech & Polishing and confirm Advanced compatibility settings → Thinking adapter is on Auto or a compatible off/low tier.
 - Increase `min_chars` so short text skips polishing.
 - Lower the LLM reference budgets for terms, recent context, and screen OCR to send less context.
 - Use a faster model.

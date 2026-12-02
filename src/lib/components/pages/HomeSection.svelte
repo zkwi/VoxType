@@ -235,8 +235,8 @@
   {#if inputStatus === "error" && activeErrorDetail}
     <div class="error-help-card">
       <strong>{activeErrorDetail.title}</strong>
-      <p><span>{t("errorCauseLabel")}：</span>{activeErrorDetail.cause}</p>
-      <p><span>{t("errorActionLabel")}：</span>{activeErrorDetail.action}</p>
+      <p><span>{t("errorCauseLabel")}</span>{activeErrorDetail.cause}</p>
+      <p><span>{t("errorActionLabel")}</span>{activeErrorDetail.action}</p>
       {#if activeErrorActions.length > 0}
         <div class="error-action-row">
           {#each activeErrorActions as action}
@@ -260,7 +260,7 @@
       <div class="voice-copy">
         <div class="hero-status">
           <span class="hero-dot" class:listening={recording} class:error={inputStatus === "error"}></span>
-          <strong>{inputStatusLabel}</strong>
+          <strong>{sessionBusy && inputStatus !== "error" ? t("sessionBusyStatus") : inputStatusLabel}</strong>
         </div>
         <h4>{requiresAsrAuth ? t("authGateTitle") : recording ? t("clickStop") : sessionBusy ? inputStatusLabel : t("clickStart")}</h4>
         <p>{requiresAsrAuth ? t("authGateDescription") : inputStatusDesc}</p>
@@ -322,7 +322,7 @@
     <p class="last-outcome-description">{t("lastOutcomeSuccessDescription")}</p>
     {#if lastSessionOutcome.warning}
       <p class="last-outcome-warning">
-        <span>{t("lastOutcomeWarningLabel")}：</span>{lastSessionOutcome.warning}
+        <span>{t("lastOutcomeWarningLabel")}</span>{lastSessionOutcome.warning}
       </p>
     {/if}
     <p class="last-outcome-memory">{t("lastOutcomeTextMemoryHint")}</p>

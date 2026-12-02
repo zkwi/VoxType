@@ -1,8 +1,13 @@
 <script lang="ts">
-  import { AlertCircle, Check, Download, Info, X } from "lucide-svelte";
+  import { AlertCircle, Check, Download, Info, RotateCcw, X } from "lucide-svelte";
   import { noticeRole } from "$lib/utils/notificationPolicy";
+  import type {
+    ActionNoticeActionIcon,
+    ActionNoticeActionTone,
+    ActionNoticeKind,
+  } from "$lib/app/notificationController.svelte";
 
-  export type ActionNoticeKind = "success" | "info" | "warning" | "error";
+  export type { ActionNoticeActionIcon, ActionNoticeActionTone, ActionNoticeKind };
 
   type Props = {
     message?: string | null;
@@ -10,6 +15,8 @@
     actionLabel?: string;
     actionBusyLabel?: string;
     actionBusy?: boolean;
+    actionIcon?: ActionNoticeActionIcon;
+    actionTone?: ActionNoticeActionTone;
     onAction?: () => void | Promise<void>;
     closeLabel: string;
     onClose: () => void;
@@ -21,10 +28,19 @@
     actionLabel = "",
     actionBusyLabel = "",
     actionBusy = false,
+    actionIcon,
+    actionTone,
     onAction,
     closeLabel,
     onClose,
   }: Props = $props();
+
+  let resolvedActionIcon = $derived<ActionNoticeActionIcon>(
+    actionIcon ?? (kind === "error" ? "retry" : "download"),
+  );
+  let resolvedActionTone = $derived<ActionNoticeActionTone>(
+    actionTone ?? (kind === "error" ? "error" : "warning"),
+  );
 
   function handleKeydown(event: KeyboardEvent) {
     if (message && event.key === "Escape" && !event.defaultPrevented) onClose();
@@ -53,8 +69,19 @@
       <span>{message}</span>
     </div>
     {#if actionLabel && onAction}
-      <button type="button" class="notice-action" disabled={actionBusy} onclick={onAction}>
-        <Download size={14} />
+      <button
+        type="button"
+        class="notice-action"
+        class:tone-error={resolvedActionTone === "error"}
+        class:tone-primary={resolvedActionTone === "primary"}
+        disabled={actionBusy}
+        onclick={onAction}
+      >
+        {#if resolvedActionIcon === "retry"}
+          <RotateCcw size={14} />
+        {:else if resolvedActionIcon === "download"}
+          <Download size={14} />
+        {/if}
         <span>{actionBusy ? actionBusyLabel || actionLabel : actionLabel}</span>
       </button>
     {/if}
@@ -127,6 +154,26 @@
   .action-notice .notice-action:hover:not(:disabled) {
     transform: translateY(-1px);
     box-shadow: 0 10px 24px rgba(217, 119, 6, 0.24);
+  }
+
+  .action-notice .notice-action.tone-error {
+    background: #dc2626;
+    border-color: rgba(185, 28, 28, 0.24);
+    box-shadow: 0 8px 20px rgba(220, 38, 38, 0.18);
+  }
+
+  .action-notice .notice-action.tone-error:hover:not(:disabled) {
+    box-shadow: 0 10px 24px rgba(220, 38, 38, 0.26);
+  }
+
+  .action-notice .notice-action.tone-primary {
+    background: var(--primary);
+    border-color: rgba(37, 99, 235, 0.22);
+    box-shadow: 0 8px 20px rgba(47, 128, 237, 0.18);
+  }
+
+  .action-notice .notice-action.tone-primary:hover:not(:disabled) {
+    box-shadow: 0 10px 24px rgba(47, 128, 237, 0.24);
   }
 
   .action-notice .notice-action:disabled {

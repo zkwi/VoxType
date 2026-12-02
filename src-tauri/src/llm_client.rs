@@ -172,15 +172,42 @@ pub fn response_was_truncated(value: &Value) -> bool {
 }
 
 fn extract_message_string_field(value: &Value, field: &str) -> String {
-    value
+    let Some(field_value) = value
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
         .and_then(|choice| choice.get("message"))
         .and_then(|message| message.get(field))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+    else {
+        return String::new();
+    };
+    extract_text_from_value(field_value)
+}
+
+fn extract_text_from_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let mut combined = String::new();
+            for part in parts {
+                match part {
+                    Value::String(text) => combined.push_str(text),
+                    Value::Object(map) => {
+                        let part_type = map.get("type").and_then(Value::as_str);
+                        if part_type.is_none() || matches!(part_type, Some("text" | "output_text"))
+                        {
+                            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                                combined.push_str(text);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            combined
+        }
+        _ => String::new(),
+    }
 }
 
 async fn send_chat_request(
@@ -329,5 +356,24 @@ mod tests {
                 }
             }
         })));
+    }
+
+    #[test]
+    fn extracts_multimodal_array_content_parts_and_skips_non_text_parts() {
+        let value = json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        {"type": "thinking", "text": "hidden chain of thought"},
+                        {"type": "text", "text": "第一段"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                        {"type": "output_text", "text": "第二段"},
+                        {"text": "第三段"}
+                    ]
+                }
+            }]
+        });
+
+        assert_eq!(extract_message_content(&value), "第一段第二段第三段");
     }
 }

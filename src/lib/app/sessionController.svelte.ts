@@ -105,9 +105,11 @@ export function createSessionController(options: SessionControllerOptions) {
         ? options.t("polishTruncatedFallback")
         : payload.warning_code === "LLM_POLISH_TOO_SHORT"
           ? options.t("polishTooShortFallback")
-          : payload.warning_code === "LLM_VISION_FALLBACK_OCR"
-            ? options.t("polishVisionFallbackOcr")
-            : payload.warning;
+          : payload.warning_code === "LLM_POLISH_TOO_LONG"
+            ? options.t("polishTooLongFallback")
+            : payload.warning_code === "LLM_VISION_FALLBACK_OCR"
+              ? options.t("polishVisionFallbackOcr")
+              : payload.warning;
     }
     if (visibleWarning) {
       options.notify(visibleWarning, "warning");

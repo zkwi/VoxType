@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{
-    utils::config::Color, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Monitor,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    utils::config::Color, AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition,
+    PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -75,6 +75,8 @@ pub fn create_overlay_window(app: &AppHandle) -> Result<(), String> {
         crate::app_log::warn(format!("设置悬浮字幕窗不可聚焦失败: {}", err));
     }
 
+    exclude_overlay_from_capture(&window);
+
     crate::app_log::info("悬浮字幕窗已创建");
     Ok(())
 }
@@ -96,21 +98,26 @@ fn show_with_payload(app: &AppHandle, ui: &UiConfig, payload: OverlayText) {
         return;
     };
     OVERLAY_REVISION.fetch_add(1, Ordering::AcqRel);
-    let effective_height = effective_overlay_height(ui.height);
-    let _ = window.set_size(LogicalSize::new(ui.width as f64, effective_height as f64));
     if let Some(monitor) = current_monitor(app).or_else(|| window.primary_monitor().ok().flatten())
     {
         let position = monitor.position();
         let size = monitor.size();
-        let scale = monitor.scale_factor().max(1.0);
-        let monitor_x = position.x as f64 / scale;
-        let monitor_y = position.y as f64 / scale;
-        let monitor_width = size.width as f64 / scale;
-        let monitor_height = size.height as f64 / scale;
-        let x = monitor_x + ((monitor_width - ui.width as f64).max(0.0) / 2.0);
-        let y = monitor_y
-            + (monitor_height - effective_height as f64 - ui.margin_bottom as f64).max(0.0);
-        let _ = window.set_position(LogicalPosition::new(x, y));
+        let (physical_pos, physical_size) = compute_overlay_physical_bounds(
+            position.x,
+            position.y,
+            size.width,
+            size.height,
+            monitor.scale_factor(),
+            ui.width,
+            ui.height,
+            ui.margin_bottom,
+        );
+        // 先按目标显示器物理坐标移动，再按该显示器缩放后的物理尺寸调整大小，避免跨 DPI 换算错位与跳动闪烁。
+        let _ = window.set_position(physical_pos);
+        let _ = window.set_size(physical_size);
+    } else {
+        let effective_height = effective_overlay_height(ui.height);
+        let _ = window.set_size(LogicalSize::new(ui.width as f64, effective_height as f64));
     }
     // 先置位再推送：字幕页收到下面的事件会立刻回查一次，必须已经能看到"正在显示"。
     OVERLAY_VISIBLE.store(true, Ordering::Release);
@@ -134,6 +141,62 @@ fn show_with_payload(app: &AppHandle, ui: &UiConfig, payload: OverlayText) {
 fn effective_overlay_height(configured_height: u32) -> u32 {
     configured_height.max(MIN_UI_HEIGHT)
 }
+
+#[allow(clippy::too_many_arguments)]
+fn compute_overlay_physical_bounds(
+    monitor_x: i32,
+    monitor_y: i32,
+    monitor_width: u32,
+    monitor_height: u32,
+    scale_factor: f64,
+    ui_width: u32,
+    ui_height: u32,
+    margin_bottom: u32,
+) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    let scale = if scale_factor.is_finite() {
+        scale_factor.max(1.0)
+    } else {
+        1.0
+    };
+    let effective_height = effective_overlay_height(ui_height);
+    let width_px = ((ui_width as f64) * scale).round().max(1.0) as u32;
+    let height_px = ((effective_height as f64) * scale).round().max(1.0) as u32;
+    let margin_bottom_px = ((margin_bottom as f64) * scale).round().max(0.0) as u32;
+
+    let x_offset = monitor_width.saturating_sub(width_px) / 2;
+    let y_offset = monitor_height
+        .saturating_sub(height_px)
+        .saturating_sub(margin_bottom_px);
+
+    let x = monitor_x.saturating_add(i32::try_from(x_offset).unwrap_or(i32::MAX));
+    let y = monitor_y.saturating_add(i32::try_from(y_offset).unwrap_or(i32::MAX));
+
+    (
+        PhysicalPosition::new(x, y),
+        PhysicalSize::new(width_px, height_px),
+    )
+}
+
+#[cfg(windows)]
+fn exclude_overlay_from_capture(window: &WebviewWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // Windows 10 2004+ 支持将悬浮窗排除出 BitBlt 截图与 OCR；旧系统不支持时静默忽略。
+    if let Err(err) = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } {
+        crate::app_log::info(format!(
+            "设置悬浮字幕窗防截图属性未生效（旧版 Windows 可忽略）: {}",
+            err
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+fn exclude_overlay_from_capture(_window: &WebviewWindow) {}
 
 fn refresh_visible_window(window: &WebviewWindow) {
     if let Err(err) = window.set_always_on_top(true) {
@@ -350,7 +413,11 @@ fn set_current_config(ui: &UiConfig) {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_overlay_height, status_payload, OverlayTextSnapshot};
+    use super::{
+        compute_overlay_physical_bounds, effective_overlay_height, status_payload,
+        OverlayTextSnapshot,
+    };
+    use tauri::{PhysicalPosition, PhysicalSize};
 
     #[test]
     fn snapshot_keeps_payload_fields_flat_next_to_visibility() {
@@ -383,5 +450,38 @@ mod tests {
         assert_eq!(payload.status_code.as_deref(), Some("starting"));
         assert_eq!(payload.fallback_text.as_deref(), Some("正在启动麦克风..."));
         assert_eq!(payload.text, "正在启动麦克风...");
+    }
+
+    #[test]
+    fn mixed_dpi_physical_bounds_center_on_target_monitor_using_its_own_scale() {
+        // 4K 150% 主屏 (0, 0)
+        let (pos, size) = compute_overlay_physical_bounds(0, 0, 3840, 2160, 1.5, 350, 64, 48);
+        assert_eq!(size, PhysicalSize::new(525, 96));
+        assert_eq!(pos, PhysicalPosition::new((3840 - 525) / 2, 2160 - 96 - 72));
+
+        // 位于右侧的 1080p 100% 副屏 (3840, 0)：直接使用目标屏物理起点与 1.0 缩放，不乘旧屏 1.5 倍率。
+        let (pos, size) = compute_overlay_physical_bounds(3840, 0, 1920, 1080, 1.0, 350, 64, 48);
+        assert_eq!(size, PhysicalSize::new(350, 64));
+        assert_eq!(
+            pos,
+            PhysicalPosition::new(3840 + (1920 - 350) / 2, 1080 - 64 - 48)
+        );
+
+        // 位于左侧负坐标的 1080p 125% 副屏 (-1920, 200)，同时校验低于 MIN_UI_HEIGHT 的高度钳制。
+        let (pos, size) =
+            compute_overlay_physical_bounds(-1920, 200, 1920, 1080, 1.25, 350, 40, 48);
+        assert_eq!(size, PhysicalSize::new(438, 65));
+        assert_eq!(
+            pos,
+            PhysicalPosition::new(-1920 + (1920 - 438) / 2, 200 + 1080 - 65 - 60)
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_physical_bounds_clamp_safely_on_narrow_monitor_or_invalid_scale() {
+        let (pos, size) =
+            compute_overlay_physical_bounds(100, 50, 300, 120, f64::NAN, 400, 80, 100);
+        assert_eq!(size, PhysicalSize::new(400, 80));
+        assert_eq!(pos, PhysicalPosition::new(100, 50));
     }
 }

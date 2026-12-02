@@ -6,7 +6,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -231,6 +231,13 @@ impl<T> Drop for LockedMemory<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ClipboardWriteReceipt {
+    written_at: Instant,
+    sequence_number: Option<u32>,
+    readback_verified: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ClipboardFormatSnapshotAction {
     TakeFormat,
@@ -282,7 +289,7 @@ pub fn output_text(
         ));
     }
 
-    let written_at = write_clipboard_text_with_retry(text, typing)?;
+    let write_receipt = write_clipboard_text_with_retry(text, typing)?;
     if typing.paste_method == "clipboard_only" {
         app_log::info("文本已写入剪贴板: method=clipboard_only");
         on_output_sent();
@@ -291,9 +298,9 @@ pub fn output_text(
     // 粘贴延迟从文本写入剪贴板那一刻算起；读回校验遇到占用而重试的时间不再额外叠加。
     thread::sleep(remaining_paste_delay(
         typing.paste_delay_ms,
-        written_at.elapsed(),
+        write_receipt.written_at.elapsed(),
     ));
-    ensure_clipboard_text_ready_for_paste(text, typing)?;
+    let paste_receipt = ensure_clipboard_text_ready_for_paste(text, typing, write_receipt)?;
     match typing.paste_method.as_str() {
         "shift_insert" => send_shortcut(VK_SHIFT, VK_INSERT, true),
         _ => send_shortcut(VK_CONTROL, VK_V, false),
@@ -306,6 +313,14 @@ pub fn output_text(
     on_output_sent();
     if let ClipboardBackup::Snapshot(original) = original_clipboard {
         thread::sleep(clipboard_restore_delay(typing));
+        let current_seq = current_clipboard_sequence_number();
+        if !should_restore_clipboard_snapshot(paste_receipt.sequence_number, current_seq) {
+            app_log::info(format!(
+                "粘贴后剪贴板内容已变化，跳过恢复原剪贴板: written_seq={:?}, current_seq={:?}",
+                paste_receipt.sequence_number, current_seq
+            ));
+            return Ok(OutputResult::ok());
+        }
         match write_clipboard_snapshot_with_retry(&original, typing) {
             Ok(()) => {
                 app_log::info(format!(
@@ -367,8 +382,11 @@ fn read_clipboard_backup_with_retry(typing: &TypingConfig) -> Result<ClipboardBa
     with_clipboard_retry(typing, || read_clipboard_backup(typing))
 }
 
-/// 写入并校验文本，返回文本实际写入剪贴板的时刻。
-fn write_clipboard_text_with_retry(text: &str, typing: &TypingConfig) -> Result<Instant, String> {
+/// 写入并校验文本，返回本次写入的时间戳、剪贴板序号和读回校验状态。
+fn write_clipboard_text_with_retry(
+    text: &str,
+    typing: &TypingConfig,
+) -> Result<ClipboardWriteReceipt, String> {
     with_clipboard_retry(typing, || write_clipboard_text_verified(text))
 }
 
@@ -404,19 +422,63 @@ fn with_clipboard_retry<T>(
     Err(last_error)
 }
 
-fn ensure_clipboard_text_ready_for_paste(text: &str, typing: &TypingConfig) -> Result<(), String> {
+fn current_clipboard_sequence_number() -> Option<u32> {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    (seq != 0).then_some(seq)
+}
+
+fn should_skip_pre_paste_readback(
+    receipt: &ClipboardWriteReceipt,
+    current_seq: Option<u32>,
+) -> bool {
+    receipt.readback_verified
+        && matches!(
+            (receipt.sequence_number, current_seq),
+            (Some(expected), Some(actual)) if expected == actual
+        )
+}
+
+fn should_restore_clipboard_snapshot(written_seq: Option<u32>, current_seq: Option<u32>) -> bool {
+    match (written_seq, current_seq) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => true,
+    }
+}
+
+fn ensure_clipboard_text_ready_for_paste(
+    text: &str,
+    typing: &TypingConfig,
+    receipt: ClipboardWriteReceipt,
+) -> Result<ClipboardWriteReceipt, String> {
+    let current_seq = current_clipboard_sequence_number();
+    if should_skip_pre_paste_readback(&receipt, current_seq) {
+        return Ok(receipt);
+    }
+    let seq_before_read = current_seq;
     match read_clipboard_text_with_retry(typing) {
-        Ok(actual) if clipboard_text_ready_for_paste(text, &actual) => Ok(()),
+        Ok(actual) if clipboard_text_ready_for_paste(text, &actual) => {
+            let seq_after_read = current_clipboard_sequence_number();
+            let stable_seq = seq_before_read.is_some() && seq_after_read == seq_before_read;
+            Ok(ClipboardWriteReceipt {
+                written_at: receipt.written_at,
+                sequence_number: if stable_seq {
+                    seq_after_read
+                } else {
+                    seq_before_read.or(receipt.sequence_number)
+                },
+                readback_verified: stable_seq,
+            })
+        }
         Ok(_) => {
             app_log::warn("粘贴前剪贴板内容已变化，重新写入本次识别文本。");
-            write_clipboard_text_with_retry(text, typing).map(|_| ())
+            write_clipboard_text_with_retry(text, typing)
         }
         Err(err) => {
             app_log::warn(format!(
                 "粘贴前读取剪贴板失败，将重新写入本次识别文本: {}",
                 err
             ));
-            write_clipboard_text_with_retry(text, typing).map(|_| ())
+            write_clipboard_text_with_retry(text, typing)
         }
     }
 }
@@ -623,21 +685,27 @@ fn write_clipboard_snapshot(snapshot: &ClipboardSnapshot) -> Result<(), String> 
     }
 }
 
-fn write_clipboard_text_verified(text: &str) -> Result<Instant, String> {
+fn write_clipboard_text_verified(text: &str) -> Result<ClipboardWriteReceipt, String> {
     write_clipboard_text(text)?;
     let written_at = Instant::now();
-    match clipboard_write_readback_verdict(text, read_clipboard_text())? {
-        true => {
-            app_log::info(format!(
-                "剪贴板写入已确认: chars={}, readback_verified=true",
-                text.chars().count()
-            ));
-        }
-        false => {
-            app_log::warn("剪贴板写入后读回校验失败，已接受写入结果继续输出。");
-        }
+    let seq_after_write = current_clipboard_sequence_number();
+    let readback_ok = clipboard_write_readback_verdict(text, read_clipboard_text())?;
+    let seq_after_verify = current_clipboard_sequence_number();
+    let readback_verified =
+        readback_ok && seq_after_write.is_some() && seq_after_verify == seq_after_write;
+    if readback_ok {
+        app_log::info(format!(
+            "剪贴板写入已确认: chars={}, readback_verified=true",
+            text.chars().count()
+        ));
+    } else {
+        app_log::warn("剪贴板写入后读回校验失败，已接受写入结果继续输出。");
     }
-    Ok(written_at)
+    Ok(ClipboardWriteReceipt {
+        written_at,
+        sequence_number: seq_after_write,
+        readback_verified,
+    })
 }
 
 fn clipboard_write_readback_verdict(
@@ -713,15 +781,16 @@ mod tests {
         clipboard_write_readback_verdict, effective_clipboard_restore_delay_ms,
         is_known_non_memory_clipboard_format, is_quiet_output_warning_code,
         is_resynthesized_after_restore, output_text, read_clipboard_backup_with_retry,
-        read_clipboard_text, remaining_paste_delay, write_clipboard_snapshot_with_retry,
+        read_clipboard_text, remaining_paste_delay, should_restore_clipboard_snapshot,
+        should_skip_pre_paste_readback, write_clipboard_snapshot_with_retry,
         write_clipboard_text_verified, ClipboardBackup, ClipboardFormatBackup,
-        ClipboardFormatSnapshotAction, ClipboardGuard, ClipboardSnapshot, LockedMemory,
-        OwnedGlobalMemory, CF_BITMAP, CF_DIB, CF_DIBV5, CF_ENHMETAFILE, CF_PALETTE, CF_TEXT,
-        CF_UNICODETEXT, MIN_RESTORE_DELAY_AFTER_PASTE_MS, WARNING_CLIPBOARD_NON_RESTORABLE,
-        WARNING_CLIPBOARD_PARTIAL_RESTORE,
+        ClipboardFormatSnapshotAction, ClipboardGuard, ClipboardSnapshot, ClipboardWriteReceipt,
+        LockedMemory, OwnedGlobalMemory, CF_BITMAP, CF_DIB, CF_DIBV5, CF_ENHMETAFILE, CF_PALETTE,
+        CF_TEXT, CF_UNICODETEXT, MIN_RESTORE_DELAY_AFTER_PASTE_MS,
+        WARNING_CLIPBOARD_NON_RESTORABLE, WARNING_CLIPBOARD_PARTIAL_RESTORE,
     };
     use crate::config::TypingConfig;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::GlobalFree;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -1033,5 +1102,43 @@ mod tests {
             WARNING_CLIPBOARD_NON_RESTORABLE
         )));
         assert!(!is_quiet_output_warning_code(None));
+    }
+
+    #[test]
+    fn pre_paste_readback_is_skipped_only_when_verified_sequence_is_unchanged() {
+        let verified = ClipboardWriteReceipt {
+            written_at: Instant::now(),
+            sequence_number: Some(42),
+            readback_verified: true,
+        };
+        assert!(should_skip_pre_paste_readback(&verified, Some(42)));
+        assert!(!should_skip_pre_paste_readback(&verified, Some(43)));
+        assert!(!should_skip_pre_paste_readback(&verified, None));
+
+        let unverified = ClipboardWriteReceipt {
+            written_at: Instant::now(),
+            sequence_number: Some(42),
+            readback_verified: false,
+        };
+        assert!(!should_skip_pre_paste_readback(&unverified, Some(42)));
+
+        let missing_seq = ClipboardWriteReceipt {
+            written_at: Instant::now(),
+            sequence_number: None,
+            readback_verified: true,
+        };
+        assert!(!should_skip_pre_paste_readback(&missing_seq, Some(42)));
+        assert!(!should_skip_pre_paste_readback(&missing_seq, None));
+    }
+
+    #[test]
+    fn clipboard_restore_skips_when_sequence_number_changed_after_paste() {
+        assert!(should_restore_clipboard_snapshot(Some(100), Some(100)));
+        assert!(!should_restore_clipboard_snapshot(Some(100), Some(101)));
+        assert!(!should_restore_clipboard_snapshot(Some(100), Some(99)));
+        // 系统未返回有效序号时退回旧行为，继续尝试恢复。
+        assert!(should_restore_clipboard_snapshot(None, Some(100)));
+        assert!(should_restore_clipboard_snapshot(Some(100), None));
+        assert!(should_restore_clipboard_snapshot(None, None));
     }
 }

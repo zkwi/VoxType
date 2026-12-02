@@ -74,6 +74,8 @@ export function createUpdateController(options: UpdateControllerOptions) {
       const result = await options.safeInvoke<InstallUpdateResult>("download_and_install_update");
       if (result) {
         options.showActionNotice(options.t("updateInstallStarted"), "success");
+      } else if (options.getStatusMessage()) {
+        options.showActionNotice(options.getStatusMessage(), "error");
       }
     } finally {
       installing = false;

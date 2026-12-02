@@ -16,10 +16,14 @@ pub(super) fn classify_asr_error(error: &str) -> &'static str {
         || error.contains("阿里云 ASR 认证")
     {
         "ASR_AUTH_MISSING"
-    } else if error == ASR_CONNECT_TIMEOUT_MESSAGE {
+    } else if error == ASR_CONNECT_TIMEOUT_MESSAGE
+        || error == crate::aliyun_asr::ALIYUN_CONNECT_TIMEOUT_MESSAGE
+    {
         "ASR_CONNECT_TIMEOUT"
     } else if error == ASR_FINAL_TIMEOUT_MESSAGE || error.contains("最终结果超时") {
         "ASR_FINAL_TIMEOUT"
+    } else if error.contains("发送") && error.contains("超时") {
+        "ASR_NETWORK_FAILED"
     } else if error == ASR_CONNECTION_CLOSED_MESSAGE
         || error.contains("连接已结束")
         || error.contains("连接已关闭")
@@ -62,7 +66,7 @@ pub(super) fn friendly_asr_connection_error(error: &str) -> String {
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
     {
-        "豆包 ASR 认证失败，请检查 App Key、Access Key 和 Resource ID。".to_string()
+        "豆包 ASR 认证失败，请检查 API Key（或 App Key / Access Key）和 Resource ID。".to_string()
     } else if lower.contains("dns")
         || lower.contains("resolve")
         || lower.contains("timeout")
@@ -81,7 +85,7 @@ pub(super) fn friendly_asr_connection_error(error: &str) -> String {
 pub(super) fn friendly_asr_service_error(code: i32) -> String {
     if (400..500).contains(&code) || (40_000_000..50_000_000).contains(&code) {
         format!(
-            "豆包 ASR 认证或权限校验失败，错误码 {}。请检查 App Key、Access Key、Resource ID 和服务权限。",
+            "豆包 ASR 认证或权限校验失败，错误码 {}。请检查 API Key（或 App Key / Access Key）、Resource ID 和服务权限。",
             code
         )
     } else {
@@ -109,9 +113,30 @@ mod tests {
 
     #[test]
     fn explains_common_asr_failures() {
-        assert!(friendly_asr_connection_error("HTTP error: 401 Unauthorized").contains("认证失败"));
+        let auth_error = friendly_asr_connection_error("HTTP error: 401 Unauthorized");
+        assert!(auth_error.contains("认证失败"));
+        assert!(auth_error.contains("API Key"));
+        assert!(auth_error.contains("App Key"));
+        assert_eq!(classify_asr_error(&auth_error), "ASR_AUTH_MISSING");
+
         assert!(friendly_asr_connection_error("dns error").contains("无法连接"));
-        assert!(friendly_asr_service_error(40_000_001).contains("权限"));
+
+        let service_auth_error = friendly_asr_service_error(40_000_001);
+        assert!(service_auth_error.contains("权限"));
+        assert!(service_auth_error.contains("API Key"));
+        assert_eq!(classify_asr_error(&service_auth_error), "ASR_AUTH_MISSING");
+    }
+
+    #[test]
+    fn aliyun_connect_timeout_and_ws_send_timeout_map_to_expected_error_codes() {
+        assert_eq!(
+            classify_asr_error(crate::aliyun_asr::ALIYUN_CONNECT_TIMEOUT_MESSAGE),
+            "ASR_CONNECT_TIMEOUT"
+        );
+        assert_eq!(
+            classify_asr_error("发送 ASR 音频包超时，请检查网络连接后重试。"),
+            "ASR_NETWORK_FAILED"
+        );
     }
 
     #[test]

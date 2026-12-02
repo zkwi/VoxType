@@ -12,6 +12,7 @@ type NoticeKind = "success" | "info" | "warning" | "error";
 type PrivacyControllerOptions = {
   t: (key: CopyKey, values?: Record<string, string>) => string;
   safeInvoke: SafeInvoke;
+  getStatusMessage: () => string;
   showActionNotice: (message: string, kind: NoticeKind) => void;
   canConfirm: () => boolean;
   refreshStats: () => Promise<void>;
@@ -42,6 +43,8 @@ export function createPrivacyController(options: PrivacyControllerOptions) {
       if (result) {
         options.showActionNotice(options.t("privacyRecentContextCleared"), "success");
         await refreshStatus();
+      } else if (options.getStatusMessage()) {
+        options.showActionNotice(options.getStatusMessage(), "error");
       }
     } finally {
       clearingRecentContext = false;
@@ -57,6 +60,8 @@ export function createPrivacyController(options: PrivacyControllerOptions) {
       if (result) {
         options.showActionNotice(options.t("autoHotwordsHistoryCleared"), "success");
         await Promise.all([options.refreshAutoHotwordStatus(), refreshStatus()]);
+      } else if (options.getStatusMessage()) {
+        options.showActionNotice(options.getStatusMessage(), "error");
       }
     } finally {
       clearingAutoHotwordHistory = false;
@@ -72,6 +77,8 @@ export function createPrivacyController(options: PrivacyControllerOptions) {
       if (result) {
         options.showActionNotice(options.t("privacyUsageStatsCleared"), "success");
         await Promise.all([options.refreshStats(), refreshStatus()]);
+      } else if (options.getStatusMessage()) {
+        options.showActionNotice(options.getStatusMessage(), "error");
       }
     } finally {
       clearingUsageStats = false;

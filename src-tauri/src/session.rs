@@ -81,6 +81,7 @@ struct InnerSession {
     message: String,
     error_code: Option<String>,
     generation: u64,
+    stop_grace_ms: u64,
     skip_post_editing: Option<watch::Sender<bool>>,
     audio_capture: Option<AudioCapture>,
     volume_state: Option<VolumeState>,
@@ -159,6 +160,7 @@ impl SessionController {
             inner.message = "Recording is starting.".to_string();
             inner.error_code = None;
             inner.generation = inner.generation.wrapping_add(1);
+            inner.stop_grace_ms = loaded.data.audio.stop_grace_ms;
             inner.skip_post_editing = None;
             inner.audio_capture = None;
             inner.volume_state = None;
@@ -187,6 +189,11 @@ impl SessionController {
             no_feedback_auto_stop_seconds,
             loaded.data.audio.mute_system_volume_while_recording
         ));
+        // 先发起屏幕截图采集再弹出悬浮窗，减少自身悬浮提示进入截图与 OCR 的概率，
+        // 同时先于麦克风启动和系统静音抢出 OCR 窗口；仅在 LLM 配置完整且未被判定为纯文本模型时编码截图。
+        let capture_image_for_llm = should_capture_screen_image_for_llm(&loaded.data);
+        let screen_context_rx =
+            screen_context::spawn_capture(&loaded.data.screen_context, capture_image_for_llm);
         if let Some(app) = app.as_ref() {
             overlay::show_status(app, &loaded.data.ui, "starting", overlay::STARTING_TEXT);
             let starting = SessionState {
@@ -197,13 +204,6 @@ impl SessionController {
             };
             emit_state(Some(app), &starting);
         }
-        // 屏幕 OCR 与（可选）压缩截图在独立线程里单次截图并行生成，先于麦克风启动和系统静音发起，
-        // 多抢出这段时间，让首包能用上 OCR 上下文，润色也能直接复用截图。
-        let capture_image_for_llm = loaded.data.screen_context.enabled
-            && loaded.data.llm_post_edit.enabled
-            && loaded.data.screen_context.uses_screenshot_for_llm();
-        let screen_context_rx =
-            screen_context::spawn_capture(&loaded.data.screen_context, capture_image_for_llm);
         let audio_capture = match audio::start_capture(
             &loaded.data.audio,
             Some(audio_tx),
@@ -356,9 +356,7 @@ impl SessionController {
     /// 若配置了尾音保留，会先进入 `Stopping`，短暂等待后再切到等待最终结果；
     /// generation 必须保持不变，避免旧 ASR worker 覆盖新会话状态。
     pub fn stop(&self, app: Option<AppHandle>) -> Result<SessionState, String> {
-        let loaded = config::load_config()?;
-        let grace_ms = loaded.data.audio.stop_grace_ms;
-        let generation = {
+        let (generation, grace_ms) = {
             let inner = self
                 .inner
                 .lock()
@@ -371,7 +369,10 @@ impl SessionController {
                     error_code: inner.error_code.clone(),
                 });
             }
-            inner.generation
+            if inner.phase != SessionPhase::Recording {
+                return Ok(state_from_inner(&inner));
+            }
+            (inner.generation, inner.stop_grace_ms)
         };
         let Some(state) = self.stop_generation_with_grace(
             app,
@@ -600,12 +601,47 @@ impl SessionController {
         Some((state_from_inner(&inner), guard_generation))
     }
 
+    fn force_stop_recording_generation(
+        &self,
+        generation: u64,
+        phase: SessionPhase,
+        message: &str,
+        error_code: Option<&str>,
+    ) -> Option<SessionState> {
+        let Ok(mut inner) = self.inner.lock() else {
+            app_log::warn("停止指定会话失败：session mutex poisoned");
+            return None;
+        };
+        if !inner.recording
+            || inner.generation != generation
+            || inner.phase != SessionPhase::Recording
+        {
+            return None;
+        }
+        inner.recording = false;
+        inner.phase = phase;
+        inner.message = message.to_string();
+        inner.error_code = error_code.map(str::to_string);
+        system_audio::safe_restore(inner.volume_state.take());
+        inner.audio_capture = None;
+        app_log::info(message);
+        Some(SessionState {
+            recording: false,
+            phase,
+            message: message.to_string(),
+            error_code: error_code.map(str::to_string),
+        })
+    }
+
     fn begin_stopping_generation(&self, generation: u64, message: &str) -> Option<SessionState> {
         let Ok(mut inner) = self.inner.lock() else {
             app_log::warn("停止指定会话失败：session mutex poisoned");
             return None;
         };
-        if !inner.recording || inner.generation != generation {
+        if !inner.recording
+            || inner.generation != generation
+            || inner.phase != SessionPhase::Recording
+        {
             return None;
         }
         inner.phase = SessionPhase::Stopping;
@@ -624,7 +660,7 @@ impl SessionController {
         log_source: &'static str,
     ) -> Option<SessionState> {
         if grace_ms == 0 {
-            let state = self.force_stop_generation(
+            let state = self.force_stop_recording_generation(
                 generation,
                 SessionPhase::WaitingFinalResult,
                 immediate_message,
@@ -985,6 +1021,23 @@ fn effective_stop_tail_min_wait(grace_ms: u64) -> Duration {
 #[cfg(test)]
 fn should_finish_stop_tail_wait(elapsed: Duration, min_wait: Duration) -> bool {
     elapsed >= min_wait
+}
+
+fn should_capture_screen_image_for_llm(config: &config::AppConfig) -> bool {
+    let llm = &config.llm_post_edit;
+    if !config.screen_context.enabled
+        || !config.screen_context.uses_screenshot_for_llm()
+        || !llm.enabled
+    {
+        return false;
+    }
+    let base_url = llm.base_url.trim();
+    let api_key = llm.api_key.trim();
+    let model = llm.model.trim();
+    if base_url.is_empty() || api_key.is_empty() || model.is_empty() {
+        return false;
+    }
+    crate::llm_request_adapter::get_cached_model_vision_support(base_url, model) != Some(false)
 }
 
 fn is_processing_phase(phase: SessionPhase) -> bool {
@@ -1510,5 +1563,117 @@ mod tests {
             Duration::from_millis(250),
             Duration::from_millis(250),
         ));
+    }
+
+    #[test]
+    fn begin_stopping_generation_rejects_starting_and_stopping_reentry() {
+        let controller = SessionController::default();
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.recording = true;
+            inner.phase = SessionPhase::Starting;
+            inner.message = "Recording is starting.".to_string();
+            inner.generation = 50;
+            inner.stop_grace_ms = 250;
+        }
+
+        // Starting 阶段不得进入 Stopping，也不得被 stop() 覆盖。
+        assert!(controller
+            .begin_stopping_generation(50, "Recording is stopping.")
+            .is_none());
+        let state = controller.stop(None).unwrap();
+        assert_eq!(state.phase, SessionPhase::Starting);
+        assert!(state.recording);
+
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.phase = SessionPhase::Recording;
+            inner.message = "Recording started.".to_string();
+        }
+        let stopping = controller
+            .begin_stopping_generation(50, "Recording is stopping.")
+            .unwrap();
+        assert_eq!(stopping.phase, SessionPhase::Stopping);
+
+        // 已经在 Stopping 阶段时禁止重复进入或再次触发 stop_generation_with_grace。
+        assert!(controller
+            .begin_stopping_generation(50, "Duplicate stop.")
+            .is_none());
+        assert!(controller
+            .stop_generation_with_grace(None, 50, 0, "Immediate.", "Grace.", "duplicate")
+            .is_none());
+        let state = controller.stop(None).unwrap();
+        assert_eq!(state.phase, SessionPhase::Stopping);
+        assert!(state.recording);
+    }
+
+    #[test]
+    fn stop_uses_cached_stop_grace_ms_without_reloading_config() {
+        let immediate = SessionController::default();
+        {
+            let mut inner = immediate.inner.lock().unwrap();
+            inner.recording = true;
+            inner.phase = SessionPhase::Recording;
+            inner.generation = 60;
+            inner.stop_grace_ms = 0;
+        }
+        let state = immediate.stop(None).unwrap();
+        assert!(!state.recording);
+        assert_eq!(state.phase, SessionPhase::WaitingFinalResult);
+
+        let graced = SessionController::default();
+        {
+            let mut inner = graced.inner.lock().unwrap();
+            inner.recording = true;
+            inner.phase = SessionPhase::Recording;
+            inner.generation = 61;
+            inner.stop_grace_ms = 1;
+        }
+        let state = graced.stop(None).unwrap();
+        assert!(state.recording);
+        assert_eq!(state.phase, SessionPhase::Stopping);
+        std::thread::sleep(Duration::from_millis(280));
+        let final_state = graced.current_state();
+        assert!(!final_state.recording);
+        assert_eq!(final_state.phase, SessionPhase::WaitingFinalResult);
+    }
+
+    #[test]
+    fn capture_image_for_llm_requires_complete_config_and_non_text_only_model() {
+        let mut config = crate::config::AppConfig::default();
+        config.screen_context.enabled = true;
+        config.screen_context.llm_mode =
+            crate::config::SCREEN_CONTEXT_LLM_MODE_SCREENSHOT.to_string();
+        config.llm_post_edit.enabled = true;
+        config.llm_post_edit.base_url = "https://session-vision-gate.invalid/v1".to_string();
+        config.llm_post_edit.api_key = "test-key".to_string();
+        config.llm_post_edit.model = "vision-capable-or-unknown".to_string();
+
+        // 配置完整且尚未判定不支持图片时应启用截图编码。
+        assert!(super::should_capture_screen_image_for_llm(&config));
+
+        // 任一必填项缺失（未配置完整）应跳过截图编码。
+        let mut missing_key = config.clone();
+        missing_key.llm_post_edit.api_key = "   ".to_string();
+        assert!(!super::should_capture_screen_image_for_llm(&missing_key));
+
+        let mut missing_model = config.clone();
+        missing_model.llm_post_edit.model.clear();
+        assert!(!super::should_capture_screen_image_for_llm(&missing_model));
+
+        // 切到仅 OCR 模式或关闭润色时应跳过。
+        let mut ocr_only = config.clone();
+        ocr_only.screen_context.llm_mode = crate::config::SCREEN_CONTEXT_LLM_MODE_OCR.to_string();
+        assert!(!super::should_capture_screen_image_for_llm(&ocr_only));
+
+        // 已缓存为不支持图片的纯文本模型应直接跳过截图编码。
+        let mut text_only = config.clone();
+        text_only.llm_post_edit.model = "cached-text-only-model".to_string();
+        crate::llm_request_adapter::store_cached_model_vision_support(
+            &text_only.llm_post_edit.base_url,
+            &text_only.llm_post_edit.model,
+            false,
+        );
+        assert!(!super::should_capture_screen_image_for_llm(&text_only));
     }
 }

@@ -157,7 +157,7 @@ pub fn run() {
             }
             app_log::info("startup stage: global hotkey thread start");
             hotkey::start_global_hotkey_thread(app.handle().clone());
-            app_log::info("startup stage: input hook thread start");
+            app_log::info("startup stage: input hook manager init");
             hotkey::start_input_hook_thread(app.handle().clone());
             app_log::info("startup stage: setup complete");
             Ok(())

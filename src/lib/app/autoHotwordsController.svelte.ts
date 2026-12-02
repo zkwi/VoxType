@@ -15,6 +15,12 @@ import {
 import { acceptedAutoHotwordCount as countAcceptedAutoHotwords, dedupeHotwords, normalizeHotwords } from "$lib/utils/hotwords";
 import { clonePlain } from "$lib/utils/config";
 
+export function syncMultilineDraft(currentDraft: string, externalItems: string[]): string {
+  const externalText = externalItems.join("\n");
+  const normalizedDraft = normalizeHotwords(currentDraft).join("\n");
+  return normalizedDraft === externalText ? currentDraft : externalText;
+}
+
 type SafeInvoke = <T>(
   command: string,
   args?: Record<string, unknown>,

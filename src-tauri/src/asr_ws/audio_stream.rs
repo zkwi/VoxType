@@ -13,14 +13,25 @@ const CATCH_UP_BACKLOG_PACKETS: usize = 2;
 
 /// 发包节奏：只影响发送间隔，不改变音频分片大小。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SendPace {
+pub(crate) enum SendPace {
     Realtime,
     CatchUp,
     TailFlush,
 }
 
-pub(super) struct AudioSendPacer {
+pub(crate) struct AudioSendPacer {
+    last_sent_at: Option<Instant>,
     next_send_at: Option<Instant>,
+}
+
+pub(crate) fn send_pace_for_queue(input_closed: bool, remaining_packets: usize) -> SendPace {
+    if input_closed {
+        SendPace::TailFlush
+    } else if remaining_packets >= CATCH_UP_BACKLOG_PACKETS {
+        SendPace::CatchUp
+    } else {
+        SendPace::Realtime
+    }
 }
 
 pub(super) struct AsrAudioQueue {
@@ -92,13 +103,7 @@ impl AsrAudioQueue {
 
     /// 取出一包后调用：按剩余积压决定下一包的发送节奏。
     pub(super) fn send_pace(&self) -> SendPace {
-        if self.closed {
-            SendPace::TailFlush
-        } else if self.pending_packets.len() >= CATCH_UP_BACKLOG_PACKETS {
-            SendPace::CatchUp
-        } else {
-            SendPace::Realtime
-        }
+        send_pace_for_queue(self.closed, self.pending_packets.len())
     }
 
     fn drain_complete_packets(&mut self) {
@@ -123,18 +128,21 @@ impl AsrAudioQueue {
 }
 
 impl AudioSendPacer {
-    pub(super) fn new() -> Self {
-        Self { next_send_at: None }
+    pub(crate) fn new() -> Self {
+        Self {
+            last_sent_at: None,
+            next_send_at: None,
+        }
     }
 
-    fn interval_for_audio_bytes(byte_len: usize) -> Duration {
+    pub(crate) fn interval_for_audio_bytes(byte_len: usize) -> Duration {
         Duration::from_millis(
             asr_pcm_duration_ms_for_bytes(byte_len)
                 .clamp(audio::ASR_MIN_SEGMENT_MS, audio::ASR_MAX_SEGMENT_MS),
         )
     }
 
-    pub(super) fn ready_to_send(&self) -> bool {
+    pub(crate) fn ready_to_send(&self) -> bool {
         self.next_send_at
             .map(|next_send_at| Instant::now() >= next_send_at)
             .unwrap_or(true)
@@ -154,17 +162,36 @@ impl AudioSendPacer {
         }
     }
 
-    pub(super) fn mark_sent_bytes(&mut self, byte_len: usize, pace: SendPace) {
+    pub(crate) fn mark_sent_bytes(&mut self, byte_len: usize, pace: SendPace) {
+        self.mark_sent_bytes_at(Instant::now(), byte_len, pace);
+    }
+
+    fn mark_sent_bytes_at(&mut self, now: Instant, byte_len: usize, pace: SendPace) {
         let interval = match pace {
             SendPace::Realtime => Self::interval_for_audio_bytes(byte_len),
             SendPace::CatchUp => CATCH_UP_SEND_INTERVAL,
             SendPace::TailFlush => TAIL_FLUSH_SEND_INTERVAL,
         };
-        self.next_send_at = Some(Instant::now() + interval);
+        self.last_sent_at = Some(now);
+        self.next_send_at = Some(now + interval);
+    }
+
+    /// 录音输入关闭后，把先前按实时/追赶节奏排出的下一次发包时间收敛到尾部清空节奏，
+    /// 避免最后一两包尾音卡在上一包的 200ms 计时器上。
+    pub(crate) fn clamp_for_tail_flush(&mut self) {
+        let Some(last_sent_at) = self.last_sent_at else {
+            return;
+        };
+        let tail_send_at = last_sent_at + TAIL_FLUSH_SEND_INTERVAL;
+        if let Some(next_send_at) = self.next_send_at {
+            if next_send_at > tail_send_at {
+                self.next_send_at = Some(tail_send_at);
+            }
+        }
     }
 }
 
-pub(super) fn websocket_response_poll_timeout(
+pub(crate) fn websocket_response_poll_timeout(
     audio_finished: bool,
     audio_pacer: &AudioSendPacer,
     default_timeout: Duration,
@@ -366,6 +393,7 @@ mod tests {
     #[test]
     fn final_wait_uses_default_response_poll_timeout_after_audio_finished() {
         let pacer = AudioSendPacer {
+            last_sent_at: None,
             next_send_at: Some(Instant::now() - Duration::from_millis(1)),
         };
 
@@ -377,5 +405,57 @@ mod tests {
             websocket_response_poll_timeout(true, &pacer, RESPONSE_POLL_TIMEOUT),
             RESPONSE_POLL_TIMEOUT
         );
+    }
+
+    #[test]
+    fn tail_flush_clamp_shortens_pending_realtime_and_catch_up_timers() {
+        let sent_at = Instant::now();
+        let realtime_bytes = asr_pcm_bytes_for_ms(200) as usize;
+        let mut pacer = AudioSendPacer::new();
+
+        // 未发过包时 clamp 不应引入等待。
+        pacer.clamp_for_tail_flush();
+        assert!(pacer.ready_to_send());
+
+        // 200ms 实时定时器应被收敛到 last_sent_at + 50ms。
+        pacer.mark_sent_bytes_at(sent_at, realtime_bytes, SendPace::Realtime);
+        assert_eq!(
+            pacer.next_send_at,
+            Some(sent_at + Duration::from_millis(200))
+        );
+        pacer.clamp_for_tail_flush();
+        assert_eq!(
+            pacer.next_send_at,
+            Some(sent_at + Duration::from_millis(50))
+        );
+
+        // 100ms 追赶定时器同样应被收敛到 last_sent_at + 50ms。
+        pacer.mark_sent_bytes_at(sent_at, realtime_bytes, SendPace::CatchUp);
+        pacer.clamp_for_tail_flush();
+        assert_eq!(
+            pacer.next_send_at,
+            Some(sent_at + Duration::from_millis(50))
+        );
+
+        // 已经是 50ms 尾部清空节奏时保持不变。
+        pacer.mark_sent_bytes_at(sent_at, realtime_bytes, SendPace::TailFlush);
+        pacer.clamp_for_tail_flush();
+        assert_eq!(
+            pacer.next_send_at,
+            Some(sent_at + Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn tail_flush_clamp_makes_pacer_immediately_ready_when_tail_interval_elapsed() {
+        let mut pacer = AudioSendPacer::new();
+        let realtime_bytes = asr_pcm_bytes_for_ms(200) as usize;
+        let sent_at = Instant::now() - Duration::from_millis(80);
+
+        pacer.mark_sent_bytes_at(sent_at, realtime_bytes, SendPace::Realtime);
+        assert!(!pacer.ready_to_send());
+
+        pacer.clamp_for_tail_flush();
+        assert!(pacer.ready_to_send());
     }
 }

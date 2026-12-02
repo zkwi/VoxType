@@ -7,10 +7,30 @@ const overlayStatusKeys: Record<string, CopyKey | undefined> = {
   recording: "overlayStatusRecording",
   post_editing: "overlayStatusPostEditing",
   empty: "overlayStatusEmpty",
+  EMPTY_TRANSCRIPT: "overlayStatusEmpty",
+  ASR_EMPTY_RESULT: "overlayStatusEmpty",
   paste_failed: "overlayStatusPasteFailed",
+  PASTE_FAILED: "overlayStatusPasteFailed",
+  CLIPBOARD_WRITE_FAILED: "overlayStatusClipboardWriteFailed",
+  CLIPBOARD_NON_RESTORABLE: "clipboardNonRestorableWarning",
+  CLIPBOARD_RESTORE_FAILED: "clipboardRestoreFailedWarning",
   MIC_DEVICE_NOT_FOUND: "overlayStatusMicMissing",
   MIC_START_FAILED: "overlayStatusMicStartFailed",
   MIC_STREAM_FAILED: "overlayStatusMicDisconnected",
+  CONFIG_MISSING: "overlayStatusAsrAuthFailed",
+  ASR_AUTH_MISSING: "overlayStatusAsrAuthFailed",
+  ASR_AUTH_FAILED: "overlayStatusAsrAuthFailed",
+  ASR_CONNECT_TIMEOUT: "overlayStatusAsrConnectTimeout",
+  ASR_CONNECT_FAILED: "overlayStatusAsrConnectFailed",
+  ASR_FINAL_TIMEOUT: "overlayStatusAsrFinalTimeout",
+  ASR_CONNECTION_CLOSED: "overlayStatusAsrConnectionClosed",
+  ASR_NETWORK_FAILED: "overlayStatusAsrNetworkFailed",
+  ASR_SERVICE_FAILED: "overlayStatusAsrServiceFailed",
+};
+
+const outputWarningKeys: Record<string, CopyKey | undefined> = {
+  CLIPBOARD_NON_RESTORABLE: "clipboardNonRestorableWarning",
+  CLIPBOARD_RESTORE_FAILED: "clipboardRestoreFailedWarning",
 };
 
 export function overlayStatusText(
@@ -20,6 +40,15 @@ export function overlayStatusText(
 ) {
   const key = statusCode ? overlayStatusKeys[statusCode] : undefined;
   return key ? t(key) : fallbackText;
+}
+
+export function outputWarningText(
+  warningCode: string | null | undefined,
+  fallbackWarning: string,
+  t: Translate,
+) {
+  const key = warningCode ? outputWarningKeys[warningCode] : undefined;
+  return key ? t(key) : fallbackWarning;
 }
 
 export function invokeErrorCode(command: string): UserErrorCode | null {

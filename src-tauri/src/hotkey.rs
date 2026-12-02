@@ -8,16 +8,17 @@ use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
-    VIRTUAL_KEY, VK_A, VK_B, VK_C, VK_D, VK_E, VK_F, VK_G, VK_H, VK_I, VK_J, VK_K, VK_L, VK_M,
-    VK_N, VK_O, VK_P, VK_Q, VK_R, VK_RCONTROL, VK_RMENU, VK_S, VK_T, VK_U, VK_V, VK_W, VK_X, VK_Y,
-    VK_Z,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_A, VK_B, VK_C, VK_D, VK_E, VK_F, VK_G, VK_H, VK_I, VK_J,
+    VK_K, VK_L, VK_M, VK_N, VK_O, VK_P, VK_Q, VK_R, VK_RCONTROL, VK_RMENU, VK_S, VK_T, VK_U, VK_V,
+    VK_W, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN,
-    WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::app_log;
@@ -26,8 +27,9 @@ use crate::session::SessionController;
 
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_TEST_ID: i32 = 991;
+const WM_RECONCILE_HOOKS: u32 = WM_APP + 1;
 static GLOBAL_HOTKEY_THREAD_ID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
-static INPUT_HOOK_THREAD_ID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+static HOOK_MANAGER: Mutex<HookManagerState> = Mutex::new(HookManagerState::new());
 static HOOK_TRIGGER_TX: OnceLock<Sender<&'static str>> = OnceLock::new();
 static TOGGLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static HOTKEY_TRIGGER_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -70,6 +72,80 @@ fn forward_capture_event(key: u8, pressed: bool) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DesiredInputHooks {
+    keyboard: bool,
+    mouse: bool,
+}
+
+impl DesiredInputHooks {
+    fn from_triggers(triggers: &TriggerConfig) -> Self {
+        Self {
+            keyboard: triggers.right_alt_enabled || triggers.right_ctrl_enabled,
+            mouse: triggers.middle_mouse_enabled,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.keyboard || self.mouse
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookManagerAction {
+    None,
+    SpawnThread,
+    NotifyThread(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HookManagerState {
+    runtime_enabled: bool,
+    desired: DesiredInputHooks,
+    thread_id: Option<u32>,
+    spawning: bool,
+}
+
+impl HookManagerState {
+    const fn new() -> Self {
+        Self {
+            runtime_enabled: false,
+            desired: DesiredInputHooks {
+                keyboard: false,
+                mouse: false,
+            },
+            thread_id: None,
+            spawning: false,
+        }
+    }
+
+    fn update_desired(&mut self, desired: DesiredInputHooks) -> HookManagerAction {
+        self.desired = desired;
+        if !self.runtime_enabled {
+            return HookManagerAction::None;
+        }
+        if let Some(thread_id) = self.thread_id {
+            HookManagerAction::NotifyThread(thread_id)
+        } else if desired.any() && !self.spawning {
+            self.spawning = true;
+            HookManagerAction::SpawnThread
+        } else {
+            HookManagerAction::None
+        }
+    }
+
+    fn enable_runtime(&mut self, desired: DesiredInputHooks) -> HookManagerAction {
+        self.runtime_enabled = true;
+        self.update_desired(desired)
+    }
+
+    fn disable_runtime(&mut self) -> Option<u32> {
+        self.runtime_enabled = false;
+        self.desired = DesiredInputHooks::default();
+        self.thread_id
+    }
+}
+
 pub fn refresh_trigger_config() {
     match config::load_config() {
         Ok(loaded) => refresh_trigger_config_from(&loaded.data.triggers),
@@ -85,6 +161,12 @@ pub fn refresh_trigger_config_from(triggers: &TriggerConfig) {
     MIDDLE_MOUSE_TRIGGER_ENABLED.store(triggers.middle_mouse_enabled, Ordering::Release);
     RIGHT_ALT_TRIGGER_ENABLED.store(triggers.right_alt_enabled, Ordering::Release);
     RIGHT_CTRL_TRIGGER_ENABLED.store(triggers.right_ctrl_enabled, Ordering::Release);
+    let desired = DesiredInputHooks::from_triggers(triggers);
+    let action = HOOK_MANAGER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .update_desired(desired);
+    execute_hook_manager_action(action);
 }
 
 fn apply_conservative_trigger_defaults() {
@@ -92,6 +174,44 @@ fn apply_conservative_trigger_defaults() {
     MIDDLE_MOUSE_TRIGGER_ENABLED.store(false, Ordering::Release);
     RIGHT_ALT_TRIGGER_ENABLED.store(false, Ordering::Release);
     RIGHT_CTRL_TRIGGER_ENABLED.store(false, Ordering::Release);
+    let action = HOOK_MANAGER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .update_desired(DesiredInputHooks::default());
+    execute_hook_manager_action(action);
+}
+
+fn current_desired_hooks_from_atomics() -> DesiredInputHooks {
+    DesiredInputHooks {
+        keyboard: RIGHT_ALT_TRIGGER_ENABLED.load(Ordering::Acquire)
+            || RIGHT_CTRL_TRIGGER_ENABLED.load(Ordering::Acquire),
+        mouse: MIDDLE_MOUSE_TRIGGER_ENABLED.load(Ordering::Acquire),
+    }
+}
+
+fn execute_hook_manager_action(action: HookManagerAction) {
+    match action {
+        HookManagerAction::None => {}
+        HookManagerAction::SpawnThread => {
+            if let Err(err) = thread::Builder::new()
+                .name("voxtype-input-hook".to_string())
+                .spawn(|| {
+                    if let Err(err) = run_input_hook_loop() {
+                        app_log::warn(format!("input hook thread failed: {}", err));
+                    }
+                })
+            {
+                let mut state = HOOK_MANAGER
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.spawning = false;
+                app_log::warn(format!("启动输入钩子线程失败: {}", err));
+            }
+        }
+        HookManagerAction::NotifyThread(thread_id) => unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_RECONCILE_HOOKS, WPARAM(0), LPARAM(0));
+        },
+    }
 }
 
 pub fn start_global_hotkey_thread(app: AppHandle) {
@@ -126,11 +246,20 @@ pub fn restart_global_hotkey_thread(app: AppHandle) -> Result<(), String> {
         .map_err(|_| "等待快捷键重新注册超时，请稍后再试或重启应用。".to_string())?
 }
 
+fn register_hotkey_modifiers(modifiers: HOT_KEY_MODIFIERS) -> HOT_KEY_MODIFIERS {
+    modifiers | MOD_NOREPEAT
+}
+
 pub fn can_register_hotkey(value: &str) -> Result<(), String> {
     let (modifiers, key) = parse_hotkey(value)?;
     unsafe {
-        RegisterHotKey(None, HOTKEY_TEST_ID, modifiers, key.0 as u32)
-            .map_err(|err| format!("该快捷键可能已被其他程序占用: {}", err))?;
+        RegisterHotKey(
+            None,
+            HOTKEY_TEST_ID,
+            register_hotkey_modifiers(modifiers),
+            key.0 as u32,
+        )
+        .map_err(|err| format!("该快捷键可能已被其他程序占用: {}", err))?;
         let _ = UnregisterHotKey(None, HOTKEY_TEST_ID);
     }
     Ok(())
@@ -151,16 +280,28 @@ pub fn start_input_hook_thread(app: AppHandle) {
         }
     });
 
-    thread::spawn(|| {
-        if let Err(err) = run_input_hook_loop() {
-            app_log::warn(format!("input hook thread failed: {}", err));
-        }
-    });
+    let desired = current_desired_hooks_from_atomics();
+    let action = HOOK_MANAGER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .enable_runtime(desired);
+    if !desired.any() {
+        app_log::info("未启用右 Alt / 右 Ctrl / 鼠标中键触发，按需跳过低级输入钩子注册。");
+    }
+    execute_hook_manager_action(action);
 }
 
 pub fn stop_input_threads() {
     post_quit(&GLOBAL_HOTKEY_THREAD_ID);
-    post_quit(&INPUT_HOOK_THREAD_ID);
+    let hook_tid = HOOK_MANAGER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .disable_runtime();
+    if let Some(thread_id) = hook_tid {
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn run_global_hotkey_loop(
@@ -190,7 +331,12 @@ fn run_global_hotkey_loop(
         }
     };
     unsafe {
-        if let Err(err) = RegisterHotKey(None, HOTKEY_ID, modifiers, key.0 as u32) {
+        if let Err(err) = RegisterHotKey(
+            None,
+            HOTKEY_ID,
+            register_hotkey_modifiers(modifiers),
+            key.0 as u32,
+        ) {
             let message = format!("注册全局热键失败: {}，hotkey={}", err, hotkey_text);
             send_hotkey_ready(&mut ready, Err(message.clone()));
             return Err(message);
@@ -316,35 +462,146 @@ fn parse_hotkey(value: &str) -> Result<(HOT_KEY_MODIFIERS, VIRTUAL_KEY), String>
     Ok((modifiers, key))
 }
 
-fn run_input_hook_loop() -> Result<(), String> {
-    let _thread_id = ThreadIdGuard::new(&INPUT_HOOK_THREAD_ID);
-    let keyboard_hook =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) }
-            .map_err(|err| format!("注册键盘钩子失败: {}", err))?;
-    let mouse_hook = match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) }
-    {
-        Ok(hook) => hook,
-        Err(err) => {
-            unsafe {
-                let _ = UnhookWindowsHookEx(keyboard_hook);
-            }
-            return Err(format!("注册鼠标钩子失败: {}", err));
-        }
-    };
-    app_log::info("输入钩子已注册: 右 Alt / 右 Ctrl / 鼠标中键。");
+struct HookThreadRegistrationGuard(u32);
 
+impl Drop for HookThreadRegistrationGuard {
+    fn drop(&mut self) {
+        let mut state = HOOK_MANAGER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.thread_id == Some(self.0) {
+            state.thread_id = None;
+        }
+    }
+}
+
+fn describe_active_hooks(keyboard: bool, mouse: bool) -> &'static str {
+    match (keyboard, mouse) {
+        (true, true) => "键盘(右 Alt / 右 Ctrl) + 鼠标(鼠标中键)",
+        (true, false) => "键盘(右 Alt / 右 Ctrl)",
+        (false, true) => "鼠标(鼠标中键)",
+        (false, false) => "无",
+    }
+}
+
+fn reconcile_os_hooks(
+    keyboard_hook: &mut Option<HHOOK>,
+    mouse_hook: &mut Option<HHOOK>,
+    desired: DesiredInputHooks,
+) -> bool {
+    let before = (keyboard_hook.is_some(), mouse_hook.is_some());
+
+    if desired.keyboard && keyboard_hook.is_none() {
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) } {
+            Ok(hook) => *keyboard_hook = Some(hook),
+            Err(err) => app_log::warn(format!("注册键盘钩子失败: {}", err)),
+        }
+    } else if !desired.keyboard {
+        if let Some(hook) = keyboard_hook.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+    }
+
+    if desired.mouse && mouse_hook.is_none() {
+        match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) } {
+            Ok(hook) => *mouse_hook = Some(hook),
+            Err(err) => app_log::warn(format!("注册鼠标钩子失败: {}", err)),
+        }
+    } else if !desired.mouse {
+        if let Some(hook) = mouse_hook.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+    }
+
+    let after = (keyboard_hook.is_some(), mouse_hook.is_some());
+    if after != before {
+        app_log::info(format!(
+            "输入钩子状态已更新: {}",
+            describe_active_hooks(after.0, after.1)
+        ));
+    }
+    after.0 || after.1
+}
+
+fn unhook_all(keyboard_hook: &mut Option<HHOOK>, mouse_hook: &mut Option<HHOOK>) {
+    if let Some(hook) = keyboard_hook.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+    if let Some(hook) = mouse_hook.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+}
+
+fn run_input_hook_loop() -> Result<(), String> {
     let mut msg = MSG::default();
+    // 先触发 Win32 消息队列创建，再发布 thread_id，避免 PostThreadMessageW 命中未初始化队列。
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    let tid = unsafe { GetCurrentThreadId() };
+    let initial_desired = {
+        let mut state = HOOK_MANAGER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.spawning = false;
+        if !state.runtime_enabled || !state.desired.any() {
+            return Ok(());
+        }
+        state.thread_id = Some(tid);
+        state.desired
+    };
+    let _registration_guard = HookThreadRegistrationGuard(tid);
+
+    let mut keyboard_hook: Option<HHOOK> = None;
+    let mut mouse_hook: Option<HHOOK> = None;
+    if !reconcile_os_hooks(&mut keyboard_hook, &mut mouse_hook, initial_desired) {
+        return Err("按需注册低级输入钩子失败".to_string());
+    }
+
     loop {
         let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if result.0 == -1 {
-            unsafe {
-                let _ = UnhookWindowsHookEx(keyboard_hook);
-                let _ = UnhookWindowsHookEx(mouse_hook);
-            }
+            unhook_all(&mut keyboard_hook, &mut mouse_hook);
             return Err("读取输入钩子消息失败".to_string());
         }
         if result.0 == 0 {
             break;
+        }
+        if msg.message == WM_RECONCILE_HOOKS {
+            let next_desired = {
+                let mut state = HOOK_MANAGER
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !state.runtime_enabled || !state.desired.any() {
+                    if state.thread_id == Some(tid) {
+                        state.thread_id = None;
+                    }
+                    None
+                } else {
+                    Some(state.desired)
+                }
+            };
+            let Some(next_desired) = next_desired else {
+                break;
+            };
+            if !reconcile_os_hooks(&mut keyboard_hook, &mut mouse_hook, next_desired) {
+                let mut state = HOOK_MANAGER
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.thread_id == Some(tid) {
+                    state.thread_id = None;
+                }
+                break;
+            }
+            continue;
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -352,9 +609,10 @@ fn run_input_hook_loop() -> Result<(), String> {
         }
     }
 
-    unsafe {
-        let _ = UnhookWindowsHookEx(keyboard_hook);
-        let _ = UnhookWindowsHookEx(mouse_hook);
+    let had_any = keyboard_hook.is_some() || mouse_hook.is_some();
+    unhook_all(&mut keyboard_hook, &mut mouse_hook);
+    if had_any {
+        app_log::info("输入钩子已全部卸载。");
     }
     Ok(())
 }
@@ -688,5 +946,102 @@ mod tests {
         assert!(!trigger_enabled("middle_mouse"));
         assert!(!trigger_enabled("right_alt"));
         assert!(!trigger_enabled("right_ctrl"));
+    }
+
+    #[test]
+    fn hotkey_registration_modifiers_include_mod_norepeat() {
+        let (modifiers, _key) = parse_hotkey("Ctrl + Q").unwrap();
+        let registered = super::register_hotkey_modifiers(modifiers);
+        assert!(registered.contains(windows::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL));
+        assert!(registered.contains(windows::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT));
+    }
+
+    #[test]
+    fn desired_input_hooks_follow_on_demand_trigger_switches() {
+        let default_triggers = TriggerConfig::default();
+        let default_hooks = super::DesiredInputHooks::from_triggers(&default_triggers);
+        assert_eq!(
+            default_hooks,
+            super::DesiredInputHooks {
+                keyboard: false,
+                mouse: false
+            }
+        );
+        assert!(!default_hooks.any());
+
+        let keyboard_only = super::DesiredInputHooks::from_triggers(&TriggerConfig {
+            hotkey_enabled: true,
+            middle_mouse_enabled: false,
+            right_alt_enabled: false,
+            right_ctrl_enabled: true,
+        });
+        assert_eq!(
+            keyboard_only,
+            super::DesiredInputHooks {
+                keyboard: true,
+                mouse: false
+            }
+        );
+
+        let mouse_only = super::DesiredInputHooks::from_triggers(&TriggerConfig {
+            hotkey_enabled: true,
+            middle_mouse_enabled: true,
+            right_alt_enabled: false,
+            right_ctrl_enabled: false,
+        });
+        assert_eq!(
+            mouse_only,
+            super::DesiredInputHooks {
+                keyboard: false,
+                mouse: true
+            }
+        );
+    }
+
+    #[test]
+    fn hook_manager_state_machine_spawns_notifies_and_stops_on_demand() {
+        let mut mgr = super::HookManagerState::new();
+        let none = super::DesiredInputHooks::default();
+        let kb = super::DesiredInputHooks {
+            keyboard: true,
+            mouse: false,
+        };
+        let both = super::DesiredInputHooks {
+            keyboard: true,
+            mouse: true,
+        };
+
+        // 未启用运行时时（如单测），刷新配置不拉起真实钩子线程。
+        assert_eq!(mgr.update_desired(kb), super::HookManagerAction::None);
+
+        // 默认配置启用运行时：0 钩子，不拉起线程。
+        assert_eq!(mgr.enable_runtime(none), super::HookManagerAction::None);
+        assert!(!mgr.spawning);
+
+        // 打开右 Ctrl：触发拉起线程，并发重复刷新不会重复拉起。
+        assert_eq!(
+            mgr.update_desired(kb),
+            super::HookManagerAction::SpawnThread
+        );
+        assert!(mgr.spawning);
+        assert_eq!(mgr.update_desired(both), super::HookManagerAction::None);
+        assert_eq!(mgr.desired, both);
+
+        // 线程就绪后记录 thread_id，后续切换通过 WM_RECONCILE_HOOKS 通知。
+        mgr.spawning = false;
+        mgr.thread_id = Some(4242);
+        assert_eq!(
+            mgr.update_desired(kb),
+            super::HookManagerAction::NotifyThread(4242)
+        );
+        assert_eq!(
+            mgr.update_desired(none),
+            super::HookManagerAction::NotifyThread(4242)
+        );
+
+        // 退出时 disable_runtime 返回活跃 thread_id 并清空期望钩子。
+        assert_eq!(mgr.disable_runtime(), Some(4242));
+        assert!(!mgr.runtime_enabled);
+        assert_eq!(mgr.desired, none);
     }
 }

@@ -110,7 +110,9 @@
         <img src="/app-icon.svg" alt="" aria-hidden="true" draggable="false" data-tauri-drag-region />
       </span>
       <strong data-tauri-drag-region>{t("appTitle")}</strong>
-      <span class="window-product-name" data-tauri-drag-region>VoxType</span>
+      {#if t("appTitle") !== "VoxType"}
+        <span class="window-product-name" data-tauri-drag-region>VoxType</span>
+      {/if}
       {#if configSaveState !== "idle"}
         {#if configSaveState === "error"}
           <button
@@ -814,20 +816,6 @@
     gap: 13px;
   }
 
-  @media (max-width: 920px) {
-    .shell {
-      grid-template-columns: 210px minmax(0, 1fr);
-    }
-
-    .content {
-      padding: 16px;
-    }
-
-    .content.overview-content {
-      overflow: auto;
-    }
-  }
-
   @media (max-width: 1040px) {
     .shell,
     .ui-compact .shell {
@@ -852,6 +840,16 @@
 
     .window-controls .tray-action span {
       display: none;
+    }
+  }
+
+  @media (max-width: 920px) {
+    .content {
+      padding: 16px;
+    }
+
+    .content.overview-content {
+      overflow: auto;
     }
   }
 

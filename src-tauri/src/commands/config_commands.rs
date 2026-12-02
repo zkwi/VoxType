@@ -405,8 +405,11 @@ pub(crate) fn open_aliyun_asr_docs(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) fn set_tray_language(app: AppHandle, language: String) -> Result<(), String> {
-    tray::set_language(&app, &language)
+pub(crate) async fn set_tray_language(app: AppHandle, language: String) -> Result<(), String> {
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn_blocking(move || tray::set_language(&app_for_task, &language))
+        .await
+        .map_err(|err| format!("更新托盘语言任务异常: {}", err))?
 }
 
 #[tauri::command]

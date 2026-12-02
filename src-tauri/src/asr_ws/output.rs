@@ -1,3 +1,4 @@
+use crate::config::AppConfig;
 use crate::session::{SessionController, SessionPhase};
 use crate::{app_log, config, hotword_history, overlay, stats, text_output};
 use serde::Serialize;
@@ -6,6 +7,21 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 pub(super) const ATTENTION_OVERLAY_HOLD: Duration = Duration::from_millis(1_800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PostPasteSideEffectsConfig {
+    pub(super) remember_recent_context: bool,
+    pub(super) append_hotword_history: bool,
+}
+
+impl PostPasteSideEffectsConfig {
+    pub(super) fn from_app_config(config: &AppConfig) -> Self {
+        Self {
+            remember_recent_context: config.context.enable_recent_context,
+            append_hotword_history: config.auto_hotwords.enabled,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AsrFinalText {
@@ -19,17 +35,34 @@ pub struct AsrFinalText {
     pub warning_code: Option<String>,
 }
 
+fn run_optional_transcript_hooks(
+    side_effects: PostPasteSideEffectsConfig,
+    remember_recent: impl FnOnce() -> Result<(), String>,
+    append_hotwords: impl FnOnce() -> Result<(), String>,
+) {
+    if side_effects.remember_recent_context {
+        if let Err(err) = remember_recent() {
+            app_log::warn(format!("写入 recent context 失败: {}", err));
+        }
+    }
+    if side_effects.append_hotword_history {
+        if let Err(err) = append_hotwords() {
+            app_log::warn(format!("写入自动热词历史失败: {}", err));
+        }
+    }
+}
+
 pub(super) fn record_successful_transcript_side_effects(
     app: &AppHandle,
+    side_effects: PostPasteSideEffectsConfig,
     text: &str,
     duration: f64,
 ) {
-    if let Err(err) = config::remember_recent_context(text) {
-        app_log::warn(format!("写入 recent context 失败: {}", err));
-    }
-    if let Err(err) = hotword_history::append_transcript(text) {
-        app_log::warn(format!("写入自动热词历史失败: {}", err));
-    }
+    run_optional_transcript_hooks(
+        side_effects,
+        || config::remember_recent_context(text),
+        || hotword_history::append_transcript(text),
+    );
     if let Err(err) = stats::append_event(text, duration) {
         app_log::warn(err);
     } else if let Err(err) = app.emit("usage-stats-updated", stats::load_stats_snapshot()) {
@@ -130,6 +163,15 @@ pub(super) fn handle_empty_transcript(
     overlay::run_for_generation(app, session, generation, overlay::hide);
 }
 
+fn overlay_error_payload<'a>(error_code: &'a str, error: &str) -> (&'a str, String) {
+    let code = error_code.trim();
+    if code == "PASTE_FAILED" {
+        ("paste_failed", overlay::PASTE_FAILED_TEXT.to_string())
+    } else {
+        (code, format!("识别失败: {}", error))
+    }
+}
+
 pub(super) fn emit_error(
     app: &AppHandle,
     session: &SessionController,
@@ -138,16 +180,12 @@ pub(super) fn emit_error(
     error: String,
 ) {
     app_log::warn(&error);
-    let message = if error_code == "PASTE_FAILED" {
-        overlay::PASTE_FAILED_TEXT.to_string()
-    } else {
-        format!("识别失败: {}", error)
-    };
+    let (status_code, message) = overlay_error_payload(error_code, &error);
     if session.is_current_generation(generation) {
-        if error_code == "PASTE_FAILED" {
-            overlay::update_status(app, "paste_failed", &message);
-        } else {
+        if status_code.is_empty() {
             overlay::update_text(app, message);
+        } else {
+            overlay::update_status(app, status_code, &message);
         }
     }
     let _ = app.emit(
@@ -168,7 +206,12 @@ pub(super) fn emit_error(
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_output_sent_session, should_hold_overlay_for_output_warning};
+    use super::{
+        finish_output_sent_session, overlay_error_payload, run_optional_transcript_hooks,
+        should_hold_overlay_for_output_warning, PostPasteSideEffectsConfig,
+    };
+    use crate::config::AppConfig;
+    use crate::overlay;
     use crate::text_output::WARNING_CLIPBOARD_PARTIAL_RESTORE;
 
     #[test]
@@ -202,5 +245,62 @@ mod tests {
         let state = session.current_state();
         assert!(!state.recording);
         assert_eq!(state.phase, crate::session::SessionPhase::Succeeded);
+    }
+
+    #[test]
+    fn post_paste_hooks_short_circuit_when_features_are_disabled() {
+        let default_config = AppConfig::default();
+        let flags = PostPasteSideEffectsConfig::from_app_config(&default_config);
+        assert!(!flags.remember_recent_context);
+        assert!(!flags.append_hotword_history);
+
+        let mut recent_called = false;
+        let mut hotword_called = false;
+        run_optional_transcript_hooks(
+            flags,
+            || {
+                recent_called = true;
+                Ok(())
+            },
+            || {
+                hotword_called = true;
+                Ok(())
+            },
+        );
+        assert!(!recent_called);
+        assert!(!hotword_called);
+
+        let mut enabled_config = AppConfig::default();
+        enabled_config.context.enable_recent_context = true;
+        enabled_config.auto_hotwords.enabled = true;
+        let enabled_flags = PostPasteSideEffectsConfig::from_app_config(&enabled_config);
+        run_optional_transcript_hooks(
+            enabled_flags,
+            || {
+                recent_called = true;
+                Ok(())
+            },
+            || {
+                hotword_called = true;
+                Ok(())
+            },
+        );
+        assert!(recent_called);
+        assert!(hotword_called);
+    }
+
+    #[test]
+    fn overlay_error_payload_preserves_error_code_for_localization() {
+        let (code, fallback) = overlay_error_payload("PASTE_FAILED", "ignored");
+        assert_eq!(code, "paste_failed");
+        assert_eq!(fallback, overlay::PASTE_FAILED_TEXT);
+
+        let (code, fallback) = overlay_error_payload("ASR_CONNECT_TIMEOUT", "连接语音服务超时。");
+        assert_eq!(code, "ASR_CONNECT_TIMEOUT");
+        assert_eq!(fallback, "识别失败: 连接语音服务超时。");
+
+        let (code, fallback) = overlay_error_payload("  ", "未知错误");
+        assert_eq!(code, "");
+        assert_eq!(fallback, "识别失败: 未知错误");
     }
 }

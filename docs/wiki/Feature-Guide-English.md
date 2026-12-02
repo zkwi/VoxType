@@ -43,7 +43,7 @@ Use General & Shortcuts to turn the main shortcut off. Backup triggers pause dur
 | Right Alt | Off | Can conflict with IMEs or shortcuts |
 | Right Ctrl | Off | Release Right Ctrl to start or stop recording when enabled |
 
-Enable Right Ctrl under General & Shortcuts → Extra start options. VoxType takes over the key while enabled, so shortcuts using Right Ctrl stop working in other apps. Left Ctrl works as usual.
+Extra triggers (Right Alt, Right Ctrl, and Middle mouse) are all off by default with no low-level keyboard or mouse hooks installed. Hooks are installed on demand only while an extra trigger is enabled, and VoxType takes over that key (for example, while Right Ctrl is enabled, Right Ctrl shortcuts stop working in other apps while Left Ctrl works as usual). The main shortcut ignores OS key-repeat while held down so holding it does not immediately stop recording.
 
 Avoid enabling multiple easy-to-misfire triggers unless you really need them.
 
@@ -111,7 +111,7 @@ General & Shortcuts exposes:
 - `Ctrl+V`: default and suitable for most text fields.
 - `Shift+Insert`: useful for apps that intercept `Ctrl+V`.
 - Clipboard only: useful when you do not want VoxType to send paste keys.
-- Restore clipboard after paste: on by default.
+- Restore clipboard after paste: on by default. If the clipboard changes before the restore delay elapses (for example, you press `Ctrl+C` or start another dictation right away), VoxType skips restoring the stale snapshot so newer content is never overwritten.
 
 Low-level clipboard restore delay, snapshot size, and retry parameters stay in `config.toml`.
 
@@ -139,7 +139,7 @@ Tips:
 
 - Short messages often do not need polishing.
 - Documentation, meeting notes, and requirement drafts benefit more from polishing.
-- If polishing is slow, first confirm the automatic adapter test after auto-save has finished, then rerun the thinking adapter test manually if needed, disable thinking, raise `min_chars`, or choose a faster model. Raising timeout can reduce failures, but it does not make the model faster.
+- If polishing is slow, first confirm the automatic adapter test after auto-save has finished, then check Advanced compatibility settings → Thinking adapter is on Auto or a compatible off/low tier and rerun the test manually if needed, raise `min_chars`, or choose a faster model. Raising timeout can reduce failures, but it does not make the model faster.
 - If the text contains code paths, filenames, highlighted UI items, or English identifiers, keep default screenshot reference enabled so multimodal models can see the active screen and selection alongside hotwords, and still verify the final text manually.
 
 ## 8. Hotwords, Scene Notes, and Prompts
@@ -168,7 +168,7 @@ In daily use, start with hotwords and scene notes. Open Advanced prompt settings
 
 - Edit the system prompt and user prompt template in Advanced prompt settings under Vocabulary & Context. Set minimum polishing length in Speech & Polishing → AI polishing.
 - AI polishing offers Natural, Formal, and Proofread only presets. Editing either prompt turns the style into Custom.
-- Truncated or unusually short model output falls back to the complete transcript. When polishing changes the text, open Home to compare or copy the original, including after dictating from the tray. Clearing the preview, hiding the window again, or starting another recording clears it.
+- Truncated, unusually short, or unusually long model output falls back to the complete transcript. When polishing changes the text, open Home to compare or copy the original, including after dictating from the tray. Clearing the preview, hiding the window again, or starting another recording clears it.
 - Adjust LLM reference budgets in `config.toml`.
 - Final prompt preview shows how recognition terms, writing/product preferences, optional recent context, and your active screen reference policy (screenshot or budgeted OCR) are appended as reference information.
 - The default prompt separates short and long text: short messages, one-line commands, and questions get light correction, with natural punctuation allowed but no expansion; long spoken notes, records, retrospectives, explanations, meeting notes, product feedback, and investment reviews are polished into publishable prose, usually as 2-4 natural paragraphs.
@@ -197,16 +197,16 @@ Enable it when you frequently dictate recurring business terms, product names, o
 
 ## 10. Screen Context (Screenshot & OCR)
 
-Screen context captures the current display or active window once when recording starts, producing both a compressed screenshot (sent directly to AI polishing by default) and Windows OCR text (used by speech recognition and as automatic polishing fallback for text-only models) to help resolve UI selections, names, filenames, and code identifiers.
+Screen context captures the current display or active window once when recording starts (before the floating caption appears, and with the caption excluded from capture). It runs local Windows OCR first for speech recognition, then compresses the same captured frame in the background for multimodal LLM polishing (with Windows OCR also serving as automatic fallback for text-only models) to help resolve UI selections, names, filenames, and code identifiers.
 
 Privacy and stability:
 
-- On by default, with the current display as the capture range and compressed screenshot (up to 1600px long edge) as the default AI reference mode. Under Vocabulary & Context → Screen context, you can switch to Windows OCR text only, switch to the current window only, preview both the compressed screenshot and OCR output, or adjust the OCR character limit in advanced settings.
+- On by default, with the current display as the capture range and compressed screenshot (up to 1600px long edge) as the default AI reference mode. Under Vocabulary & Context → Screen context, you can switch to Windows OCR text only, switch to the current window only, preview both the compressed screenshot and OCR output, or adjust the OCR character limit in advanced settings. When LLM polishing is off/unconfigured or the model is already known to be text-only, screenshot encoding is skipped to avoid extra background work.
 - Text-only AI models are detected from `/v1/models` capability declarations or runtime API responses, fall back cleanly to OCR text, and are cached for the session.
 - Screenshots and OCR text are used only for the current request and are not written to logs, stats, config, or cache.
 - The test preview shows compressed screenshot dimensions/size plus recognized text, can be cleared immediately, and clears automatically when the window is hidden, the app exits, or a new recording starts.
 - Failure or timeout is skipped automatically and does not block recording, ASR, polishing, clipboard, or paste.
-- Both parallel screenshot encoding and late OCR results are retrieved without blocking at LLM polishing time.
+- Both the post-OCR background screenshot and any late OCR result are retrieved without blocking at LLM polishing time.
 - Manage settings on Privacy & local data opens Screen context, where you can narrow capture, switch to OCR-only, or disable the feature.
 
 ## 11. Privacy & Local Data
@@ -230,6 +230,7 @@ Captions are designed for recording feedback:
 - Errors.
 - Captions collapse formatting line breaks and repeated whitespace from interim ASR text. Measured text that fits stays on one line, with only a one-pixel font reduction near the boundary; text switches to two measured-width lines only after it truly overflows. When geometry allows, the first line uses at least 90% of the width while the second keeps at least three characters. Overflowing captions keep the longest fully visible recent suffix without orphan characters, leading punctuation on line two, or horizontal clipping. The runtime window is at least `52px` high, including for legacy low-height settings.
 - An anomalous one-to-four-character interim drop in the same recording session does not replace an already complete caption; substantial revisions still update normally.
+- The overlay excludes itself from screen capture (so captions never enter screen-context screenshots or OCR), positions using the target monitor's physical scale for mixed-DPI multi-monitor setups, and localizes error notices to the selected UI language.
 
 Captions do not show paste-state noise, internal paths, or debug stacks.
 
@@ -277,7 +278,7 @@ Updates:
 | --- | --- |
 | Faster real-time captions | Keep the internal 200ms audio segments and ensure network stability |
 | Faster final output | Disable LLM polishing or increase `min_chars` |
-| Faster polishing | Rerun the thinking adapter test, keep thinking disabled, and choose a faster model |
+| Faster polishing | Rerun the thinking adapter test, confirm Thinking adapter is on Auto or a compatible off/low tier, and choose a faster model |
 | More reliable paste | Keep clipboard restore enabled and increase restore delay if needed |
 | Fewer accidental triggers | Keep Right Alt, Right Ctrl, and middle mouse off |
-| Better proper nouns | Maintain hotwords, scene notes, and screen OCR context |
+| Better proper nouns | Maintain hotwords, scene notes, and screen context (screenshot and OCR) |

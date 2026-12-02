@@ -6,19 +6,25 @@
 //! recent context, or auto-hotword history.
 
 use crate::config::effective_hotwords;
+use crate::screen_context::PendingScreenContext;
 use crate::session::{SessionController, SessionPhase};
 use crate::{
     app_log, asr,
     asr_activity::AsrActivityReporter,
-    asr_ws::{self, LiveCaptionBuffer},
+    asr_ws::{
+        self, abort_if_stale_generation, close_websocket_quietly, send_pace_for_queue,
+        send_ws_message_with_timeout, websocket_response_poll_timeout, AudioSendPacer,
+        LiveCaptionBuffer, PartialTextLimiter, WS_SEND_TIMEOUT,
+    },
     audio,
     config::AppConfig,
 };
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use futures_util::{Sink, Stream, StreamExt};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio_tungstenite::connect_async;
@@ -34,7 +40,8 @@ const RESPONSE_POLL_TIMEOUT: Duration = Duration::from_millis(20);
 const CONTEXT_MESSAGE_LIMIT: usize = 5;
 const CONTEXT_MESSAGE_MAX_CHARS: usize = 400;
 const CONTEXT_HOTWORD_LIMIT: usize = 80;
-const ALIYUN_CONNECT_TIMEOUT_MESSAGE: &str = "连接阿里云 ASR 超时，请检查网络或代理后重试。";
+pub(crate) const ALIYUN_CONNECT_TIMEOUT_MESSAGE: &str =
+    "连接阿里云 ASR 超时，请检查网络或代理后重试。";
 const ALIYUN_FINAL_TIMEOUT_MESSAGE: &str = "等待阿里云 ASR 最终结果超时，请检查网络后重试。";
 const ALIYUN_CONNECTION_CLOSED_MESSAGE: &str =
     "阿里云 ASR 连接已结束，但未返回完整最终结果。请重试，或检查网络稳定性。";
@@ -151,14 +158,17 @@ pub(crate) async fn test_connection(config: &AppConfig) -> Result<(), String> {
     .await?;
     let task_id = Uuid::new_v4().to_string();
     send_run_task(&mut websocket, &task_id, &test_config, Vec::new()).await?;
-    wait_for_task_started(&mut websocket, TASK_STARTED_TIMEOUT).await?;
-    websocket
-        .send(Message::Binary(silent_test_audio(&test_config).into()))
-        .await
-        .map_err(|err| format!("发送阿里云 ASR 测试音频失败: {}", err))?;
+    wait_for_task_started(&mut websocket, TASK_STARTED_TIMEOUT, || true).await?;
+    send_ws_message_with_timeout(
+        &mut websocket,
+        Message::Binary(silent_test_audio(&test_config).into()),
+        WS_SEND_TIMEOUT,
+        "发送阿里云 ASR 测试音频",
+    )
+    .await?;
     send_finish_task(&mut websocket, &task_id).await?;
     wait_for_task_finished(&mut websocket, TEST_FINISHED_TIMEOUT).await?;
-    let _ = websocket.close(None).await;
+    close_websocket_quietly(&mut websocket).await;
     Ok(())
 }
 
@@ -168,24 +178,47 @@ pub(crate) async fn recognize_stream(
     app: AppHandle,
     session: SessionController,
     generation: u64,
-    screen_context: Option<&str>,
+    screen_context: Arc<PendingScreenContext>,
     activity: AsrActivityReporter,
 ) -> Result<String, String> {
     validate_configured(&config)?;
 
     let request = build_client_request(&config)?;
-    let (mut websocket, _) = await_connect(
-        connect_async(request),
-        CONNECT_TIMEOUT,
-        ALIYUN_CONNECT_TIMEOUT_MESSAGE,
-    )
-    .await?;
-    app_log::info("阿里云 ASR WebSocket 已连接");
+    // 握手与屏幕 OCR 等待并行，在握手完成当下即记录纯建连耗时。
+    let connect_started = Instant::now();
+    let connect_future = async {
+        let result = await_connect(
+            connect_async(request),
+            CONNECT_TIMEOUT,
+            ALIYUN_CONNECT_TIMEOUT_MESSAGE,
+        )
+        .await;
+        if result.is_ok() {
+            app_log::info(format!(
+                "阿里云 ASR WebSocket 已连接: elapsed_ms={}",
+                connect_started.elapsed().as_millis()
+            ));
+        }
+        result
+    };
+    let (connect_result, screen_context_text) =
+        futures_util::future::join(connect_future, screen_context.resolve()).await;
+    let (mut websocket, _) = connect_result?;
+    abort_if_stale_generation(&session, generation, &mut websocket, "阿里云").await?;
 
     let task_id = Uuid::new_v4().to_string();
-    let context = build_context_payload(&config, screen_context);
+    let context = build_context_payload(&config, screen_context_text.as_deref());
     send_run_task(&mut websocket, &task_id, &config, context).await?;
-    wait_for_task_started(&mut websocket, TASK_STARTED_TIMEOUT).await?;
+    if let Err(err) = wait_for_task_started(&mut websocket, TASK_STARTED_TIMEOUT, || {
+        session.is_current_generation(generation)
+    })
+    .await
+    {
+        if !session.is_current_generation(generation) {
+            close_websocket_quietly(&mut websocket).await;
+        }
+        return Err(err);
+    }
     app_log::info("阿里云 ASR 任务已启动");
 
     let mut pending_audio: VecDeque<Vec<u8>> = VecDeque::new();
@@ -195,13 +228,17 @@ pub(crate) async fn recognize_stream(
     let mut final_wait_started: Option<Instant> = None;
     let final_timeout =
         Duration::from_secs_f64(config.request.final_result_timeout_seconds.max(0.5));
+    let mut partial_limiter = PartialTextLimiter::new();
     let mut live_caption = LiveCaptionBuffer::new();
+    let mut last_feedback_text = String::new();
     let mut gate = AliyunFinalGate {
         task_started: true,
         ..AliyunFinalGate::default()
     };
 
     loop {
+        abort_if_stale_generation(&session, generation, &mut websocket, "阿里云").await?;
+
         if !audio_input_closed {
             loop {
                 match audio_rx.try_recv() {
@@ -213,6 +250,7 @@ pub(crate) async fn recognize_stream(
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         audio_input_closed = true;
+                        audio_pacer.clamp_for_tail_flush();
                         break;
                     }
                 }
@@ -221,11 +259,18 @@ pub(crate) async fn recognize_stream(
 
         if !finish_task_sent && audio_pacer.ready_to_send() {
             if let Some(chunk) = pending_audio.pop_front() {
-                websocket
-                    .send(Message::Binary(chunk.clone().into()))
-                    .await
-                    .map_err(|err| format!("发送阿里云 ASR 音频失败: {}", err))?;
-                audio_pacer.mark_sent_bytes(chunk.len());
+                let chunk_len = chunk.len();
+                send_ws_message_with_timeout(
+                    &mut websocket,
+                    Message::Binary(chunk.into()),
+                    WS_SEND_TIMEOUT,
+                    "发送阿里云 ASR 音频",
+                )
+                .await?;
+                audio_pacer.mark_sent_bytes(
+                    chunk_len,
+                    send_pace_for_queue(audio_input_closed, pending_audio.len()),
+                );
             } else if audio_input_closed {
                 send_finish_task(&mut websocket, &task_id).await?;
                 finish_task_sent = true;
@@ -240,33 +285,42 @@ pub(crate) async fn recognize_stream(
                     )
                     .is_none()
                 {
+                    close_websocket_quietly(&mut websocket).await;
                     return Err("ASR session expired.".to_string());
                 }
                 app_log::info("阿里云 ASR finish-task 已发送");
             }
         }
 
-        let poll_timeout = if finish_task_sent {
-            RESPONSE_POLL_TIMEOUT
-        } else {
-            audio_pacer.response_poll_timeout(RESPONSE_POLL_TIMEOUT)
-        };
+        let poll_timeout =
+            websocket_response_poll_timeout(finish_task_sent, &audio_pacer, RESPONSE_POLL_TIMEOUT);
         if let Some(event) = poll_server_event(&mut websocket, poll_timeout).await? {
+            abort_if_stale_generation(&session, generation, &mut websocket, "阿里云").await?;
             if let Some(surface_event) = gate.apply(event) {
-                if provider_surface_event_has_activity(&surface_event, &gate) {
+                if provider_surface_event_has_activity(
+                    &surface_event,
+                    &gate,
+                    &mut last_feedback_text,
+                ) {
                     activity.mark_feedback();
                 }
                 match surface_event {
                     ProviderSurfaceEvent::PartialText(text)
                     | ProviderSurfaceEvent::StableText(text) => {
-                        if let Some(text) = live_caption.update(&text) {
-                            asr_ws::emit_partial_text(&app, &text);
+                        if let Some(caption) = live_caption.update(&text) {
+                            if let Some(text) = partial_limiter.emit_or_defer(&caption) {
+                                asr_ws::emit_partial_text(&app, &text);
+                            }
                         }
                     }
                     ProviderSurfaceEvent::Finished => break,
                     ProviderSurfaceEvent::Started => {}
                 }
             }
+        }
+        abort_if_stale_generation(&session, generation, &mut websocket, "阿里云").await?;
+        if let Some(text) = partial_limiter.emit_pending_if_ready() {
+            asr_ws::emit_partial_text(&app, &text);
         }
 
         if finish_task_sent
@@ -469,34 +523,45 @@ async fn send_run_task<S>(
 where
     S: Sink<Message, Error = WsError> + Unpin,
 {
-    websocket
-        .send(Message::Text(
+    send_ws_message_with_timeout(
+        websocket,
+        Message::Text(
             build_run_task_payload(task_id, config, context)
                 .to_string()
                 .into(),
-        ))
-        .await
-        .map_err(|err| format!("发送阿里云 ASR run-task 失败: {}", err))
+        ),
+        WS_SEND_TIMEOUT,
+        "发送阿里云 ASR run-task",
+    )
+    .await
 }
 
 async fn send_finish_task<S>(websocket: &mut S, task_id: &str) -> Result<(), String>
 where
     S: Sink<Message, Error = WsError> + Unpin,
 {
-    websocket
-        .send(Message::Text(
-            build_finish_task_payload(task_id).to_string().into(),
-        ))
-        .await
-        .map_err(|err| format!("发送阿里云 ASR finish-task 失败: {}", err))
+    send_ws_message_with_timeout(
+        websocket,
+        Message::Text(build_finish_task_payload(task_id).to_string().into()),
+        WS_SEND_TIMEOUT,
+        "发送阿里云 ASR finish-task",
+    )
+    .await
 }
 
-async fn wait_for_task_started<S>(websocket: &mut S, timeout: Duration) -> Result<(), String>
+async fn wait_for_task_started<S>(
+    websocket: &mut S,
+    timeout: Duration,
+    is_still_active: impl Fn() -> bool,
+) -> Result<(), String>
 where
     S: Stream<Item = Result<Message, WsError>> + Unpin,
 {
     let started_at = Instant::now();
     loop {
+        if !is_still_active() {
+            return Err("ASR session expired.".to_string());
+        }
         if started_at.elapsed() >= timeout {
             return Err("阿里云 ASR 已连接，但未收到 task-started。".to_string());
         }
@@ -517,10 +582,22 @@ where
 fn provider_surface_event_has_activity(
     event: &ProviderSurfaceEvent,
     gate: &AliyunFinalGate,
+    last_feedback_text: &mut String,
 ) -> bool {
     match event {
-        ProviderSurfaceEvent::PartialText(text) | ProviderSurfaceEvent::StableText(text) => {
-            !text.trim().is_empty()
+        ProviderSurfaceEvent::PartialText(text) => {
+            if text.trim().is_empty() || text == last_feedback_text {
+                return false;
+            }
+            *last_feedback_text = text.clone();
+            true
+        }
+        ProviderSurfaceEvent::StableText(text) => {
+            if text.trim().is_empty() {
+                return false;
+            }
+            *last_feedback_text = text.clone();
+            true
         }
         ProviderSurfaceEvent::Finished => gate.has_final_text(),
         ProviderSurfaceEvent::Started => false,
@@ -721,50 +798,6 @@ fn silent_test_audio(config: &AppConfig) -> Vec<u8> {
     vec![0; requested.clamp(3_200, 32_000)]
 }
 
-struct AudioSendPacer {
-    next_send_at: Option<Instant>,
-}
-
-impl AudioSendPacer {
-    fn new() -> Self {
-        Self { next_send_at: None }
-    }
-
-    fn ready_to_send(&self) -> bool {
-        self.next_send_at
-            .map(|next_send_at| Instant::now() >= next_send_at)
-            .unwrap_or(true)
-    }
-
-    fn response_poll_timeout(&self, default_timeout: Duration) -> Duration {
-        let Some(next_send_at) = self.next_send_at else {
-            return default_timeout;
-        };
-        let wait = next_send_at
-            .checked_duration_since(Instant::now())
-            .unwrap_or_default();
-        if wait.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            wait.min(default_timeout)
-        }
-    }
-
-    fn mark_sent_bytes(&mut self, byte_len: usize) {
-        self.next_send_at = Some(Instant::now() + interval_for_audio_bytes(byte_len));
-    }
-}
-
-fn interval_for_audio_bytes(byte_len: usize) -> Duration {
-    let bytes_per_second =
-        audio::ASR_OUTPUT_SAMPLE_RATE as u64 * audio::ASR_OUTPUT_CHANNELS as u64 * 2;
-    let duration_ms = (byte_len as u64)
-        .saturating_mul(1000)
-        .div_ceil(bytes_per_second)
-        .clamp(audio::ASR_MIN_SEGMENT_MS, audio::ASR_MAX_SEGMENT_MS);
-    Duration::from_millis(duration_ms)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,10 +972,15 @@ mod tests {
     #[test]
     fn activity_detection_only_counts_effective_text_events() {
         let mut gate = AliyunFinalGate::default();
+        let mut last_feedback_text = String::new();
         let started = gate
             .apply(parse_server_event(r#"{"header":{"event":"task-started"}}"#).unwrap())
             .unwrap();
-        assert!(!provider_surface_event_has_activity(&started, &gate));
+        assert!(!provider_surface_event_has_activity(
+            &started,
+            &gate,
+            &mut last_feedback_text
+        ));
 
         let empty = r#"{
             "header": {"event": "result-generated"},
@@ -955,25 +993,47 @@ mod tests {
             "payload": {"output": {"sentence": {"text": "中间字幕", "sentence_end": false}}}
         }"#;
         let partial_event = gate.apply(parse_server_event(partial).unwrap()).unwrap();
-        assert!(provider_surface_event_has_activity(&partial_event, &gate));
+        assert!(provider_surface_event_has_activity(
+            &partial_event,
+            &gate,
+            &mut last_feedback_text
+        ));
+        // 静音期间重复回传相同中间文本不应重置 30s 无反馈计时器。
+        assert!(!provider_surface_event_has_activity(
+            &partial_event,
+            &gate,
+            &mut last_feedback_text
+        ));
 
         let finished_without_final = ProviderSurfaceEvent::Finished;
         let empty_gate = AliyunFinalGate::default();
         assert!(!provider_surface_event_has_activity(
             &finished_without_final,
-            &empty_gate
+            &empty_gate,
+            &mut last_feedback_text
         ));
 
-        let stable = r#"{
+        // 即使稳定分句文本与前一条中间文本相同，sentence_end=true 仍属于有效进展。
+        let stable_same_text = r#"{
             "header": {"event": "result-generated"},
-            "payload": {"output": {"sentence": {"text": "最终文本", "sentence_end": true}}}
+            "payload": {"output": {"sentence": {"text": "中间字幕", "sentence_end": true}}}
         }"#;
-        let stable_event = gate.apply(parse_server_event(stable).unwrap()).unwrap();
-        assert!(provider_surface_event_has_activity(&stable_event, &gate));
+        let stable_event = gate
+            .apply(parse_server_event(stable_same_text).unwrap())
+            .unwrap();
+        assert!(provider_surface_event_has_activity(
+            &stable_event,
+            &gate,
+            &mut last_feedback_text
+        ));
         let finished = gate
             .apply(parse_server_event(r#"{"header":{"event":"task-finished"}}"#).unwrap())
             .unwrap();
-        assert!(provider_surface_event_has_activity(&finished, &gate));
+        assert!(provider_surface_event_has_activity(
+            &finished,
+            &gate,
+            &mut last_feedback_text
+        ));
     }
 
     #[test]
@@ -997,14 +1057,36 @@ mod tests {
     }
 
     #[test]
-    fn audio_pacer_uses_documented_packet_bounds() {
+    fn audio_pacer_uses_documented_packet_bounds_and_shared_pacing() {
         assert_eq!(
-            interval_for_audio_bytes(3_200),
+            AudioSendPacer::interval_for_audio_bytes(3_200),
             Duration::from_millis(audio::ASR_MIN_SEGMENT_MS)
         );
         assert_eq!(
-            interval_for_audio_bytes(6_400),
+            AudioSendPacer::interval_for_audio_bytes(6_400),
             Duration::from_millis(audio::ASR_MAX_SEGMENT_MS)
         );
+        assert_eq!(send_pace_for_queue(false, 1), asr_ws::SendPace::Realtime);
+        assert_eq!(send_pace_for_queue(false, 2), asr_ws::SendPace::CatchUp);
+        assert_eq!(send_pace_for_queue(true, 0), asr_ws::SendPace::TailFlush);
+    }
+
+    #[test]
+    fn wait_for_task_started_exits_early_when_generation_becomes_stale() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut pending_stream = futures_util::stream::pending::<Result<Message, WsError>>();
+
+        let err = runtime
+            .block_on(wait_for_task_started(
+                &mut pending_stream,
+                Duration::from_secs(5),
+                || false,
+            ))
+            .unwrap_err();
+
+        assert_eq!(err, "ASR session expired.");
     }
 }
