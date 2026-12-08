@@ -62,7 +62,7 @@ Possible causes:
 - ASR credentials are missing, so the main workflow is locked.
 - The main shortcut is disabled.
 - The shortcut is occupied by another app.
-- VoxType is starting, stopping, waiting for the final result, polishing, or outputting text.
+- VoxType is starting, stopping, waiting for the final result (a `700ms` accidental-press guard applies right after stopping; pressing again after that window interrupts and starts a new recording), polishing, or outputting text.
 - The target app runs as administrator and blocks simulated input from a normal-permission app.
 
 Fix:
@@ -116,6 +116,18 @@ Common fixes:
 
 "Test passes" only proves that the real credentials, network/TLS path, and service permission work. The test sends a short program-generated silence packet and does not open the microphone. Empty real recordings still require separate checks for microphone capture, real audio, the provider's final event, and output.
 
+### Common Doubao Service Error Codes
+
+Network, DNS, proxy, and handshake failures are classified as connection errors (`ASR_CONNECT_FAILED`) rather than missing authentication. When Doubao returns a service business code, use the table below:
+
+| Error code | Meaning | Recommended action |
+| --- | --- | --- |
+| `45000001` | Invalid request parameters | Check the selected recognition language or custom ASR fields in `config.toml`, then switch back to Auto/default and retry |
+| `45000002` | No valid audio data received | Check Windows microphone permission, input device selection, and active audio capture (not muted or disconnected) |
+| `45000081` | Server timed out waiting for audio packets | Check network stability, proxy, or firewall and retry; no credential change is needed |
+| `45000151` | Unsupported audio format | Check microphone sample rate, channel count, or custom audio settings in `config.toml` (restore default `16000Hz` mono) |
+| `55000031` | Doubao ASR service is temporarily busy | Temporary server load or throttling; wait briefly and retry |
+
 When asking publicly, include only redacted diagnostic error codes and statuses. Do not paste real keys, full logs, or transcript text.
 
 ## Recognition Works but Text Is Not Pasted
@@ -124,10 +136,20 @@ Press `Ctrl + V` manually first. If the text appears, recognition and clipboard 
 
 When Home shows "Input completed", VoxType has copied the recognized text and attempted to paste it. Use "Copy text" to write it to the clipboard again, or "View recognized text" to inspect the latest result. This text is kept only in the current window and is cleared when the window closes or the next recording starts.
 
+If **clipboard writing or pasting fails** (for example, another app or the lock screen holds the clipboard and Windows returns `Access is denied`), VoxType keeps the finished transcript in session memory and shows a **Temporary recovery text** card on Home. Click **Copy text** to retry writing to the clipboard, or expand the text and copy it manually. It is never written to logs, stats, or disk, and clears automatically when you click **Clear**, start the next recording, or complete the next successful output.
+
+### Diagnosing Clipboard Lock Conflicts (`owner_class` Logs)
+
+When `OpenClipboard` still fails after retries, VoxType records only the redacted Windows window class name holding the clipboard lock in `voice_input.log`, such as `owner_class=...` (or `owner=none` when no owner window is reported, e.g. on a lock/secure screen). Window titles, transcripts, and user paths are never logged:
+
+1. Open the local log from General & Shortcuts or the tray menu and search for `owner_class=` or `OpenClipboard`.
+2. Identify the conflicting app from its window class name (commonly clipboard managers, screenshot utilities, remote desktop clients, or password managers).
+3. Pause aggressive clipboard locking in that app, or test with clipboard-only output in General & Shortcuts.
+
 Fix:
 
 1. Test in Notepad first.
-2. If text was copied, press `Ctrl + V` manually.
+2. If text was copied, press `Ctrl + V` manually; if clipboard writing itself failed, use Home's **Temporary recovery text** card to retry copying or copy manually.
 3. Try `Shift + Insert` or clipboard-only output in General & Shortcuts.
 4. If the target app reads the clipboard slowly, increase clipboard restore delay in `config.toml`.
 
@@ -138,8 +160,8 @@ VoxType tries to restore common clipboard formats. Bitmaps such as screenshots a
 Suggestions:
 
 - Plain text and common rich text are usually more stable.
-- Large clipboard content may hit the snapshot size limit.
-- If you copy new content (`Ctrl+C`) or quickly start another dictation before the restore delay completes, VoxType detects the clipboard change and skips restoring the stale snapshot so your newer content is never overwritten.
+- Large clipboard content may hit the snapshot size limit or the `180ms` snapshot time budget; when a single format exceeds the remaining size limit, VoxType skips only that format and keeps smaller formats so large clipboards do not stall paste.
+- If you copy new content (`Ctrl+C`) or quickly start another dictation before the restore delay completes, VoxType checks both the clipboard sequence number and current text (normalizing `\r\n` vs `\n` line endings): it skips restoring only when different text or non-text data is present, so Windows clipboard history/sync re-writing the same transcript will not block restoring your original clipboard.
 - When the previous clipboard cannot be restored at all, VoxType shows a notice and keeps the recognized text available. When only some formats could not be backed up, it stays quiet and only writes a log entry.
 - If you often handle large images, tables, or file lists, temporarily disable clipboard restore or use clipboard-only output.
 

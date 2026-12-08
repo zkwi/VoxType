@@ -26,8 +26,8 @@ static TRAY_LAST_EVENT: Mutex<Option<Instant>> = Mutex::new(None);
 static TRAY_TIMER_CLEANUP_PENDING: AtomicBool = AtomicBool::new(false);
 const TRAY_ICON_SIZE: usize = 32;
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../icons/32x32.rgba");
-const TRAY_TRANSIENT_UPDATE_ATTEMPTS: usize = 3;
-const TRAY_TRANSIENT_UPDATE_RETRY_DELAY: Duration = Duration::from_millis(150);
+// Explorer 启动初期托盘接口偶发瞬态 E_FAIL，采用指数退避重试 5 次（1 次初试 + 4 次退避，总窗口 ~1.75s）。
+const TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS: &[u64] = &[150, 300, 500, 800];
 
 const OPEN_MAIN_WINDOW_ID: &str = "open_main_window";
 const OPEN_CONFIG_ID: &str = "open_config";
@@ -115,40 +115,60 @@ pub fn set_language(app: &AppHandle, language: &str) -> Result<(), String> {
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return Ok(());
     };
+    let total_attempts = TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS.len() + 1;
     let mut menu_attempt = 0usize;
-    retry_transient_tray_update(
-        TRAY_TRANSIENT_UPDATE_ATTEMPTS,
-        TRAY_TRANSIENT_UPDATE_RETRY_DELAY,
-        || {
-            menu_attempt += 1;
-            if menu_attempt > 1 {
-                app_log::info(format!(
-                    "托盘菜单语言更新遇到临时系统错误，正在重试: attempt={}/{}",
-                    menu_attempt, TRAY_TRANSIENT_UPDATE_ATTEMPTS
-                ));
-            }
-            let menu = build_tray_menu(app, tray_labels(language))?;
-            tray.set_menu(Some(menu))
-                .map_err(|err| format!("更新托盘菜单语言失败: {}", err))
-        },
-    )?;
+    match retry_transient_tray_update(TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS, || {
+        menu_attempt += 1;
+        if menu_attempt > 1 {
+            app_log::info(format!(
+                "托盘菜单语言更新遇到临时系统错误，正在重试: attempt={}/{}",
+                menu_attempt, total_attempts
+            ));
+        }
+        let menu = build_tray_menu(app, tray_labels(language))?;
+        tray.set_menu(Some(menu))
+            .map_err(|err| format!("更新托盘菜单语言失败: {}", err))
+    }) {
+        TrayRetryOutcome::Applied => {}
+        TrayRetryOutcome::TransientExhausted(err) => {
+            app_log::warn(format!(
+                "托盘菜单语言更新在 {} 次退避重试后仍遇瞬态系统错误，已降级忽略（语言偏好已保存）: {}",
+                total_attempts, err
+            ));
+            return Ok(());
+        }
+        TrayRetryOutcome::Permanent(err) => return Err(err),
+    }
+
     let mut tooltip_attempt = 0usize;
-    retry_transient_tray_update(
-        TRAY_TRANSIENT_UPDATE_ATTEMPTS,
-        TRAY_TRANSIENT_UPDATE_RETRY_DELAY,
-        || {
-            tooltip_attempt += 1;
-            if tooltip_attempt > 1 {
-                app_log::info(format!(
-                    "托盘提示语言更新遇到临时系统错误，正在重试: attempt={}/{}",
-                    tooltip_attempt, TRAY_TRANSIENT_UPDATE_ATTEMPTS
-                ));
-            }
-            tray.set_tooltip(Some(tray_tooltip(language, current_tray_active())))
-                .map_err(|err| format!("更新托盘提示语言失败: {}", err))
-        },
-    )?;
-    Ok(())
+    match retry_transient_tray_update(TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS, || {
+        tooltip_attempt += 1;
+        if tooltip_attempt > 1 {
+            app_log::info(format!(
+                "托盘提示语言更新遇到临时系统错误，正在重试: attempt={}/{}",
+                tooltip_attempt, total_attempts
+            ));
+        }
+        tray.set_tooltip(Some(tray_tooltip(language, current_tray_active())))
+            .map_err(|err| format!("更新托盘提示语言失败: {}", err))
+    }) {
+        TrayRetryOutcome::Applied => Ok(()),
+        TrayRetryOutcome::TransientExhausted(err) => {
+            app_log::warn(format!(
+                "托盘提示语言更新在 {} 次退避重试后仍遇瞬态系统错误，已降级忽略（语言偏好已保存）: {}",
+                total_attempts, err
+            ));
+            Ok(())
+        }
+        TrayRetryOutcome::Permanent(err) => Err(err),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayRetryOutcome {
+    Applied,
+    TransientExhausted(String),
+    Permanent(String),
 }
 
 fn is_transient_tray_error(error: &str) -> bool {
@@ -159,30 +179,39 @@ fn is_transient_tray_error(error: &str) -> bool {
         || lowered.contains("unspecified error")
 }
 
-fn retry_transient_tray_update<F>(
-    max_attempts: usize,
-    retry_delay: Duration,
-    mut operation: F,
-) -> Result<(), String>
+fn retry_transient_tray_update<F>(retry_delays_ms: &[u64], operation: F) -> TrayRetryOutcome
 where
     F: FnMut() -> Result<(), String>,
 {
-    let attempts = max_attempts.max(1);
+    retry_transient_tray_update_with_sleep(retry_delays_ms, std::thread::sleep, operation)
+}
+
+fn retry_transient_tray_update_with_sleep<F, S>(
+    retry_delays_ms: &[u64],
+    mut sleep: S,
+    mut operation: F,
+) -> TrayRetryOutcome
+where
+    F: FnMut() -> Result<(), String>,
+    S: FnMut(Duration),
+{
+    let attempts = retry_delays_ms.len() + 1;
     let mut last_error = String::new();
     for attempt in 0..attempts {
         match operation() {
-            Ok(()) => return Ok(()),
+            Ok(()) => return TrayRetryOutcome::Applied,
             Err(err) => {
-                let can_retry = attempt + 1 < attempts && is_transient_tray_error(&err);
-                last_error = err;
-                if !can_retry {
-                    return Err(last_error);
+                if !is_transient_tray_error(&err) {
+                    return TrayRetryOutcome::Permanent(err);
                 }
-                std::thread::sleep(retry_delay);
+                last_error = err;
+                if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
+                    sleep(Duration::from_millis(delay_ms));
+                }
             }
         }
     }
-    Err(last_error)
+    TrayRetryOutcome::TransientExhausted(last_error)
 }
 
 fn build_tray_menu(app: &AppHandle, labels: TrayLabels) -> Result<Menu<tauri::Wry>, String> {
@@ -576,8 +605,9 @@ fn paint_status_dot(rgba: &mut [u8]) {
 mod tests {
     use super::{
         active_tray_icon_rgba, is_transient_tray_error, remaining_tray_quiet_time,
-        retry_transient_tray_update, stop_timers_on_current_thread_windows, transition_tray_active,
-        tray_labels, tray_tooltip, TRAY_ICON_SIZE, TRAY_LIBRARY_TIMER_IDS,
+        retry_transient_tray_update_with_sleep, stop_timers_on_current_thread_windows,
+        transition_tray_active, tray_labels, tray_tooltip, TrayRetryOutcome, TRAY_ICON_SIZE,
+        TRAY_LIBRARY_TIMER_IDS, TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -758,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn transient_tray_error_retry_recovers_and_skips_non_transient_errors() {
+    fn transient_tray_error_retry_uses_exponential_backoff_and_degrades_cleanly() {
         assert!(is_transient_tray_error(
             "更新托盘菜单语言失败: tray icon error: Unspecified error (os error -2147467259)"
         ));
@@ -766,33 +796,80 @@ mod tests {
         assert!(!is_transient_tray_error(
             "创建托盘菜单失败: invalid menu item"
         ));
+        assert_eq!(TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS, &[150, 300, 500, 800]);
+        assert_eq!(
+            TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS.iter().sum::<u64>(),
+            1_750
+        );
 
         let mut attempts = 0usize;
-        let recovered = retry_transient_tray_update(3, Duration::ZERO, || {
-            attempts += 1;
-            if attempts < 3 {
-                Err("tray icon error: Unspecified error (os error -2147467259)".to_string())
-            } else {
-                Ok(())
-            }
-        });
-        assert!(recovered.is_ok());
-        assert_eq!(attempts, 3);
+        let mut sleeps = Vec::new();
+        let recovered = retry_transient_tray_update_with_sleep(
+            TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+            |delay| sleeps.push(delay),
+            || {
+                attempts += 1;
+                if attempts < 5 {
+                    Err("tray icon error: Unspecified error (os error -2147467259)".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(recovered, TrayRetryOutcome::Applied);
+        assert_eq!(attempts, 5);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(150),
+                Duration::from_millis(300),
+                Duration::from_millis(500),
+                Duration::from_millis(800),
+            ]
+        );
 
         let mut non_transient_attempts = 0usize;
-        let failed = retry_transient_tray_update(3, Duration::ZERO, || {
-            non_transient_attempts += 1;
-            Err("permanent error".to_string())
-        });
-        assert!(failed.is_err());
+        let mut non_transient_sleeps = Vec::new();
+        let failed = retry_transient_tray_update_with_sleep(
+            TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+            |delay| non_transient_sleeps.push(delay),
+            || {
+                non_transient_attempts += 1;
+                Err("permanent error".to_string())
+            },
+        );
+        assert_eq!(
+            failed,
+            TrayRetryOutcome::Permanent("permanent error".to_string())
+        );
         assert_eq!(non_transient_attempts, 1);
+        assert!(non_transient_sleeps.is_empty());
 
         let mut exhausted_attempts = 0usize;
-        let exhausted = retry_transient_tray_update(3, Duration::ZERO, || {
-            exhausted_attempts += 1;
-            Err("Unspecified error (os error -2147467259)".to_string())
-        });
-        assert!(exhausted.is_err());
-        assert_eq!(exhausted_attempts, 3);
+        let mut exhausted_sleeps = Vec::new();
+        let exhausted = retry_transient_tray_update_with_sleep(
+            TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+            |delay| exhausted_sleeps.push(delay),
+            || {
+                exhausted_attempts += 1;
+                Err("Unspecified error (os error -2147467259)".to_string())
+            },
+        );
+        assert_eq!(
+            exhausted,
+            TrayRetryOutcome::TransientExhausted(
+                "Unspecified error (os error -2147467259)".to_string()
+            )
+        );
+        assert_eq!(exhausted_attempts, 5);
+        assert_eq!(
+            exhausted_sleeps,
+            vec![
+                Duration::from_millis(150),
+                Duration::from_millis(300),
+                Duration::from_millis(500),
+                Duration::from_millis(800),
+            ]
+        );
     }
 }

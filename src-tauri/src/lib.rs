@@ -108,7 +108,9 @@ pub fn run() {
             commands::session_commands::get_session_state,
             commands::session_commands::start_recording,
             commands::session_commands::stop_recording,
-            commands::session_commands::toggle_recording
+            commands::session_commands::toggle_recording,
+            commands::session_commands::clear_recovery_text,
+            commands::session_commands::copy_recovery_text
         ])
         .setup(|app| {
             app_log::info(format!(

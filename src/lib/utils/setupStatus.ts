@@ -63,7 +63,12 @@ export function buildLocalSetupStatus(config: AppConfig, devices: AudioDeviceInf
     hotkey: config.hotkey,
     paste_method: config.typing.paste_method,
     privacy_recent_context_enabled: config.context.enable_recent_context,
-    warnings: anyTriggerEnabled ? warnings.filter((warning) => warning.code !== "TRIGGER_DISABLED") : warnings,
+    warnings: warnings.filter((warning) => {
+      if (anyTriggerEnabled && warning.code === "TRIGGER_DISABLED") return false;
+      if (!missingAuth && warning.code === "ASR_AUTH_MISSING") return false;
+      if (devices.length > 0 && warning.code === "MIC_DEVICE_NOT_FOUND") return false;
+      return true;
+    }),
   };
 }
 
@@ -77,9 +82,11 @@ export function mergeSetupStatusFromConfig(config: AppConfig, currentStatus: Set
     paste_method: config.typing.paste_method,
     privacy_recent_context_enabled: config.context.enable_recent_context,
     ready: !missingAuth && currentStatus.has_audio_device && anyTriggerEnabled,
-    warnings: anyTriggerEnabled
-      ? currentStatus.warnings.filter((warning) => warning.code !== "TRIGGER_DISABLED")
-      : currentStatus.warnings,
+    warnings: currentStatus.warnings.filter((warning) => {
+      if (anyTriggerEnabled && warning.code === "TRIGGER_DISABLED") return false;
+      if (!missingAuth && warning.code === "ASR_AUTH_MISSING") return false;
+      return true;
+    }),
   };
 }
 
@@ -171,6 +178,7 @@ export function buildSetupStatusItems(params: {
       label: params.t("setupAuthLabel"),
       value: asrConnectionStatusText(params.asrStatus, params.t),
       ok: asrConnectionStatusOk(params.asrStatus),
+      checking: params.asrStatus === "testing",
       action: "asr_auth",
     },
     {

@@ -16,6 +16,9 @@ type WindowControllerOptions = {
   getConfig: () => AppConfig;
   applyLoadedConfig: (loaded: LoadedConfig) => void;
   safeInvoke: SafeInvoke;
+  hasPendingConfigChanges?: () => boolean;
+  hasConfigSaveError?: () => boolean;
+  flushPendingConfig?: () => Promise<boolean>;
   retryFailedSave: () => Promise<LoadedConfig | null>;
   discardUnsavedChanges: () => void;
 };
@@ -49,7 +52,19 @@ export function createWindowController(options: WindowControllerOptions) {
     }
   }
 
+  async function flushBeforeWindowAction(action: ConfigExitGuardRequest["action"]): Promise<boolean> {
+    if (!options.hasPendingConfigChanges?.() || !options.flushPendingConfig) return true;
+    const flushed = await options.flushPendingConfig();
+    if (!flushed) {
+      showSaveFailurePrompt({ action });
+      return false;
+    }
+    await options.safeInvoke<void>("set_config_exit_guard", { active: false }, true);
+    return true;
+  }
+
   async function requestClose() {
+    if (!(await flushBeforeWindowAction("window_close"))) return;
     try {
       await getCurrentWindow().close();
     } catch (error) {
@@ -58,7 +73,7 @@ export function createWindowController(options: WindowControllerOptions) {
   }
 
   async function confirmClosePrompt() {
-    await hideToTray(closePromptFirstTime && closePromptBehavior === "close_to_tray");
+    await hideToTray(false);
   }
 
   function cancelClosePrompt() {
@@ -68,7 +83,8 @@ export function createWindowController(options: WindowControllerOptions) {
   async function hideToTray(markSeen: boolean) {
     closePromptVisible = false;
     if (markSeen) {
-      await saveClosePreference(options.getConfig().tray.close_behavior, true);
+      const saved = await saveClosePreference(options.getConfig().tray.close_behavior, true);
+      if (!saved) return;
     }
     await options.safeInvoke<void>("hide_main_window", undefined, true);
   }
@@ -79,12 +95,14 @@ export function createWindowController(options: WindowControllerOptions) {
 
   async function closeWithoutFuturePrompt() {
     closePromptVisible = false;
-    await saveClosePreference("close_to_tray", true);
+    const saved = await saveClosePreference("close_to_tray", true);
+    if (!saved) return;
     await options.safeInvoke<void>("hide_main_window", undefined, true);
   }
 
   async function exitFromPrompt() {
     closePromptVisible = false;
+    if (!(await flushBeforeWindowAction("exit"))) return;
     await options.safeInvoke<void>("exit_application", undefined, true);
   }
 
@@ -92,6 +110,19 @@ export function createWindowController(options: WindowControllerOptions) {
     closePromptVisible = false;
     pendingGuardAction = request.action;
     saveFailurePromptVisible = true;
+  }
+
+  async function handleConfigExitGuard(request: ConfigExitGuardRequest) {
+    closePromptVisible = false;
+    if (!options.hasConfigSaveError?.() && options.hasPendingConfigChanges?.() && options.flushPendingConfig) {
+      const flushed = await options.flushPendingConfig();
+      if (flushed) {
+        pendingGuardAction = request.action;
+        await continueGuardedAction();
+        return;
+      }
+    }
+    showSaveFailurePrompt(request);
   }
 
   async function retrySaveAndContinue() {
@@ -122,7 +153,14 @@ export function createWindowController(options: WindowControllerOptions) {
     if (action === "window_close") await requestClose();
   }
 
-  async function saveClosePreference(behavior: string, noticeShown: boolean) {
+  async function saveClosePreference(behavior: string, noticeShown: boolean): Promise<boolean> {
+    if (options.hasPendingConfigChanges?.() && options.flushPendingConfig) {
+      const flushed = await options.flushPendingConfig();
+      if (!flushed) {
+        showSaveFailurePrompt({ action: "window_close" });
+        return false;
+      }
+    }
     const result = await options.safeInvoke<LoadedConfig>(
       "update_close_preference",
       {
@@ -132,6 +170,7 @@ export function createWindowController(options: WindowControllerOptions) {
       true,
     );
     if (result) options.applyLoadedConfig(result);
+    return true;
   }
 
   return {
@@ -141,6 +180,7 @@ export function createWindowController(options: WindowControllerOptions) {
     get saveFailurePromptVisible() { return saveFailurePromptVisible; },
     showClosePrompt,
     showSaveFailurePrompt,
+    handleConfigExitGuard,
     minimize,
     toggleMaximize,
     requestClose,

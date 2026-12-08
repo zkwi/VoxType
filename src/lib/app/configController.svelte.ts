@@ -9,6 +9,7 @@ import type {
 } from "$lib/types/app";
 import { clonePlain, configFingerprint, validationErrorMap } from "$lib/utils/config";
 import { configSaveState as resolveConfigSaveState, type ConfigSaveState } from "$lib/utils/configPersistence";
+import { localizeConfigSaveError, validateLocalConfigFields } from "$lib/utils/configValidation";
 import { formatFrontendError } from "$lib/utils/frontendDiagnostics";
 
 type ConfigControllerOptions = {
@@ -41,9 +42,12 @@ export function createConfigController(options: ConfigControllerOptions) {
   let configSavedRecently = $state(false);
   let lastSaveError = $state("");
   let lastSaveErrorFingerprint = $state("");
+  let lastRawSaveError: unknown = null;
   let lastPersistedConfig = clonePlain(options.getConfig());
-  let autoSaveTimer: number | undefined;
-  let configSavedIndicatorTimer: number | undefined;
+  let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let configSavedIndicatorTimer: ReturnType<typeof setTimeout> | undefined;
+  let inFlightSavePromise: Promise<LoadedConfig | null> | null = null;
+  let inFlightFlushPromise: Promise<boolean> | null = null;
   let activeSaveError = $derived(
     lastSaveError && options.getSettingsDirty() && currentConfigFingerprint() === lastSaveErrorFingerprint
       ? lastSaveError
@@ -55,19 +59,19 @@ export function createConfigController(options: ConfigControllerOptions) {
   }
 
   function clearAutoSaveTimer() {
-    if (autoSaveTimer !== undefined) window.clearTimeout(autoSaveTimer);
+    if (autoSaveTimer !== undefined) globalThis.clearTimeout(autoSaveTimer);
     autoSaveTimer = undefined;
   }
 
   function clearConfigSavedIndicatorTimer() {
-    if (configSavedIndicatorTimer !== undefined) window.clearTimeout(configSavedIndicatorTimer);
+    if (configSavedIndicatorTimer !== undefined) globalThis.clearTimeout(configSavedIndicatorTimer);
     configSavedIndicatorTimer = undefined;
   }
 
   function markConfigSavedRecently() {
     clearConfigSavedIndicatorTimer();
     configSavedRecently = true;
-    configSavedIndicatorTimer = window.setTimeout(() => {
+    configSavedIndicatorTimer = globalThis.setTimeout(() => {
       configSavedRecently = false;
       configSavedIndicatorTimer = undefined;
     }, 2400);
@@ -84,7 +88,7 @@ export function createConfigController(options: ConfigControllerOptions) {
   function scheduleAutoSaveConfig() {
     if (!options.canAutoSave()) return;
     clearAutoSaveTimer();
-    autoSaveTimer = window.setTimeout(() => {
+    autoSaveTimer = globalThis.setTimeout(() => {
       autoSaveTimer = undefined;
       void autoSaveConfig();
     }, options.autoSaveDelayMs);
@@ -105,66 +109,118 @@ export function createConfigController(options: ConfigControllerOptions) {
     const configToSave = clonePlain(options.getConfig());
     const saveFingerprint = configFingerprint(configToSave);
     saving = true;
-    try {
-      options.setValidationErrors({});
-      const hotkeyError = options.validateHotkey(configToSave.hotkey);
-      if (hotkeyError) {
-        markSaveError(hotkeyError, saveFingerprint);
-        options.setValidationErrors({ hotkey: hotkeyError });
-        options.setStatusMessage(hotkeyError);
-        if (focusErrors) options.scrollToSettingsPanel("settings-output");
+    const savePromise = (async (): Promise<LoadedConfig | null> => {
+      try {
+        options.setValidationErrors({});
+        lastRawSaveError = null;
+        const hotkeyError = options.validateHotkey(configToSave.hotkey);
+        if (hotkeyError) {
+          markSaveError(hotkeyError, saveFingerprint);
+          options.setValidationErrors({ hotkey: hotkeyError });
+          options.setStatusMessage(hotkeyError);
+          if (focusErrors) options.scrollToSettingsPanel("settings-output");
+          return null;
+        }
+        const localErrors = validateLocalConfigFields(configToSave, lastPersistedConfig, options.t);
+        if (localErrors.length > 0) {
+          const summary = options.t("validationFailed");
+          markSaveError(summary, saveFingerprint);
+          options.setValidationErrors(validationErrorMap(localErrors));
+          if (focusErrors) options.focusFirstValidationError(localErrors);
+          options.setStatusMessage(summary);
+          return null;
+        }
+        if (enforceAuth && !options.requireAuthFields(focusErrors, focusErrors)) {
+          markSaveError(options.t("validationFailed"), saveFingerprint);
+          return null;
+        }
+        if (!options.hasTauriApi()) {
+          options.setStatusMessage(options.t("browserPreview"));
+          return null;
+        }
+        const result = await invoke<LoadedConfig>("save_app_config", { config: configToSave });
+        if (result) {
+          lastPersistedConfig = clonePlain(result.data);
+          clearSaveError();
+          const resultFingerprint = configFingerprint(result.data);
+          const currentFingerprint = currentConfigFingerprint();
+          options.setSavedConfigFingerprint(resultFingerprint);
+          if (currentFingerprint === saveFingerprint) options.setConfig(result.data);
+          options.setSnapshotHotkey(result.data.hotkey);
+          options.syncSetupStatusFromConfig(result.data);
+          options.setConfigExists(result.exists);
+          options.setStatusMessage(options.t("configSaved"));
+          markConfigSavedRecently();
+          options.onConfigSaved?.(result);
+        }
+        return result;
+      } catch (error) {
+        lastRawSaveError = error;
+        const saveError = parseConfigSaveError(error);
+        markSaveError(saveError.message || options.t("validationFailed"), saveFingerprint);
+        const errors = saveError.errors ?? [];
+        options.setValidationErrors(validationErrorMap(errors));
+        if (focusErrors) options.focusFirstValidationError(errors);
+        options.setStatusMessage(saveError.message || options.t("validationFailed"));
+        options.logFrontendError(`save config failed: ${formatFrontendError(error)}`);
         return null;
+      } finally {
+        saving = false;
       }
-      if (enforceAuth && !options.requireAuthFields(focusErrors, focusErrors)) {
-        markSaveError(options.t("validationFailed"), saveFingerprint);
-        return null;
+    })().finally(() => {
+      if (inFlightSavePromise === savePromise) {
+        inFlightSavePromise = null;
       }
-      if (!options.hasTauriApi()) {
-        options.setStatusMessage(options.t("browserPreview"));
-        return null;
-      }
-      const result = await invoke<LoadedConfig>("save_app_config", { config: configToSave });
-      if (result) {
-        lastPersistedConfig = clonePlain(result.data);
-        clearSaveError();
-        const resultFingerprint = configFingerprint(result.data);
-        const currentFingerprint = currentConfigFingerprint();
-        options.setSavedConfigFingerprint(resultFingerprint);
-        if (currentFingerprint === saveFingerprint) options.setConfig(result.data);
-        options.setSnapshotHotkey(result.data.hotkey);
-        options.syncSetupStatusFromConfig(result.data);
-        options.setConfigExists(result.exists);
-        options.setStatusMessage(options.t("configSaved"));
-        markConfigSavedRecently();
-        options.onConfigSaved?.(result);
-      }
-      return result;
-    } catch (error) {
-      const saveError = parseConfigSaveError(error);
-      markSaveError(saveError.message || options.t("validationFailed"), saveFingerprint);
-      const errors = saveError.errors ?? [];
-      options.setValidationErrors(validationErrorMap(errors));
-      if (focusErrors) options.focusFirstValidationError(errors);
-      options.setStatusMessage(saveError.message || options.t("validationFailed"));
-      options.logFrontendError(`save config failed: ${formatFrontendError(error)}`);
-      return null;
-    } finally {
-      saving = false;
-    }
+    });
+    inFlightSavePromise = savePromise;
+    return savePromise;
   }
 
   function parseConfigSaveError(error: unknown): ConfigSaveError {
-    if (typeof error === "object" && error !== null) {
-      const maybeError = error as { message?: unknown; errors?: unknown };
-      return {
-        message: typeof maybeError.message === "string" ? maybeError.message : options.t("validationFailed"),
-        errors: Array.isArray(maybeError.errors) ? (maybeError.errors as ConfigValidationError[]) : [],
-      };
+    return localizeConfigSaveError(error, options.t);
+  }
+
+  function flushPendingSave(): Promise<boolean> {
+    if (inFlightFlushPromise) return inFlightFlushPromise;
+    const flushPromise = (async (): Promise<boolean> => {
+      clearAutoSaveTimer();
+      while (inFlightSavePromise) {
+        await inFlightSavePromise;
+      }
+      if (!options.getConfigLoaded() || !options.hasTauriApi()) return true;
+      if (!options.getSettingsDirty()) return !activeSaveError;
+      const saved = await persistConfig({ enforceAuth: false, focusErrors: false });
+      return Boolean(saved) && !options.getSettingsDirty();
+    })().finally(() => {
+      if (inFlightFlushPromise === flushPromise) {
+        inFlightFlushPromise = null;
+      }
+    });
+    inFlightFlushPromise = flushPromise;
+    return flushPromise;
+  }
+
+  function refreshLocalizedErrors() {
+    if (!activeSaveError && Object.keys(options.getValidationErrors()).length === 0) return;
+    const current = options.getConfig();
+    const fingerprint = currentConfigFingerprint();
+    const hotkeyError = options.validateHotkey(current.hotkey);
+    if (hotkeyError) {
+      markSaveError(hotkeyError, fingerprint);
+      options.setValidationErrors({ hotkey: hotkeyError });
+      return;
     }
-    return {
-      message: typeof error === "string" ? error : options.t("validationFailed"),
-      errors: [],
-    };
+    const localErrors = validateLocalConfigFields(current, lastPersistedConfig, options.t);
+    if (localErrors.length > 0) {
+      markSaveError(options.t("validationFailed"), fingerprint);
+      options.setValidationErrors(validationErrorMap(localErrors));
+      return;
+    }
+    if (lastRawSaveError !== null) {
+      const localized = localizeConfigSaveError(lastRawSaveError, options.t);
+      markSaveError(localized.message || options.t("validationFailed"), fingerprint);
+      options.setValidationErrors(validationErrorMap(localized.errors ?? []));
+    }
   }
 
   function fieldError(field: string) {
@@ -192,6 +248,7 @@ export function createConfigController(options: ConfigControllerOptions) {
   function clearSaveError() {
     lastSaveError = "";
     lastSaveErrorFingerprint = "";
+    lastRawSaveError = null;
   }
 
   function handleConfigReverted() {
@@ -226,6 +283,8 @@ export function createConfigController(options: ConfigControllerOptions) {
     scheduleAutoSaveConfig,
     handleConfigReverted,
     persistConfig,
+    flushPendingSave,
+    refreshLocalizedErrors,
     retryFailedSave,
     discardUnsavedChanges,
     fieldError,

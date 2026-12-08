@@ -1,3 +1,4 @@
+import type { ConfirmRequest } from "$lib/app/confirmController.svelte";
 import type { CopyKey } from "$lib/i18n";
 import type { ConnectionTestResult, LocalDataStatus } from "$lib/types/app";
 
@@ -14,29 +15,59 @@ type PrivacyControllerOptions = {
   safeInvoke: SafeInvoke;
   getStatusMessage: () => string;
   showActionNotice: (message: string, kind: NoticeKind) => void;
-  canConfirm: () => boolean;
+  requestConfirm?: (request: ConfirmRequest) => Promise<boolean>;
   refreshStats: () => Promise<void>;
   refreshAutoHotwordStatus: () => Promise<void>;
 };
 
 export function createPrivacyController(options: PrivacyControllerOptions) {
   let status = $state<LocalDataStatus | null>(null);
+  let refreshing = $state(false);
   let clearingRecentContext = $state(false);
   let clearingAutoHotwordHistory = $state(false);
   let clearingUsageStats = $state(false);
+  let confirmingRecentContext = false;
+  let confirmingAutoHotwordHistory = false;
+  let confirmingUsageStats = false;
 
   function apply(nextStatus: LocalDataStatus) {
     status = nextStatus;
   }
 
-  async function refreshStatus() {
-    const result = await options.safeInvoke<LocalDataStatus>("get_local_data_status", undefined, true);
-    if (result) status = result;
+  async function refreshStatus(showFeedback = false) {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const result = await options.safeInvoke<LocalDataStatus>("get_local_data_status", undefined, true);
+      if (result) {
+        status = result;
+        if (showFeedback) options.showActionNotice(options.t("statusRefreshed"), "success");
+      } else if (showFeedback) {
+        options.showActionNotice(options.t("statusRefreshFailed"), "error");
+      }
+    } finally {
+      refreshing = false;
+    }
   }
 
   async function clearRecentContext() {
-    if (clearingRecentContext) return;
-    if (options.canConfirm() && !window.confirm(options.t("privacyClearRecentContextConfirm"))) return;
+    if (clearingRecentContext || confirmingRecentContext) return;
+    if (options.requestConfirm) {
+      confirmingRecentContext = true;
+      let confirmed = false;
+      try {
+        confirmed = await options.requestConfirm({
+          title: options.t("privacyClearRecentContextTitle"),
+          body: options.t("privacyClearRecentContextConfirm"),
+          confirmLabel: options.t("confirmClearAction"),
+          cancelLabel: options.t("closePromptCancel"),
+          tone: "danger",
+        });
+      } finally {
+        confirmingRecentContext = false;
+      }
+      if (!confirmed) return;
+    }
     clearingRecentContext = true;
     try {
       const result = await options.safeInvoke<ConnectionTestResult>("clear_recent_context", undefined, false);
@@ -52,8 +83,23 @@ export function createPrivacyController(options: PrivacyControllerOptions) {
   }
 
   async function clearAutoHotwordHistory() {
-    if (clearingAutoHotwordHistory) return;
-    if (options.canConfirm() && !window.confirm(options.t("autoHotwordsClearConfirm"))) return;
+    if (clearingAutoHotwordHistory || confirmingAutoHotwordHistory) return;
+    if (options.requestConfirm) {
+      confirmingAutoHotwordHistory = true;
+      let confirmed = false;
+      try {
+        confirmed = await options.requestConfirm({
+          title: options.t("autoHotwordsClearHistory"),
+          body: options.t("autoHotwordsClearConfirm"),
+          confirmLabel: options.t("confirmClearAction"),
+          cancelLabel: options.t("closePromptCancel"),
+          tone: "danger",
+        });
+      } finally {
+        confirmingAutoHotwordHistory = false;
+      }
+      if (!confirmed) return;
+    }
     clearingAutoHotwordHistory = true;
     try {
       const result = await options.safeInvoke<ConnectionTestResult>("clear_hotword_history", undefined, false);
@@ -69,8 +115,23 @@ export function createPrivacyController(options: PrivacyControllerOptions) {
   }
 
   async function clearUsageStats() {
-    if (clearingUsageStats) return;
-    if (options.canConfirm() && !window.confirm(options.t("privacyClearUsageStatsConfirm"))) return;
+    if (clearingUsageStats || confirmingUsageStats) return;
+    if (options.requestConfirm) {
+      confirmingUsageStats = true;
+      let confirmed = false;
+      try {
+        confirmed = await options.requestConfirm({
+          title: options.t("privacyClearUsageStatsTitle"),
+          body: options.t("privacyClearUsageStatsConfirm"),
+          confirmLabel: options.t("confirmClearAction"),
+          cancelLabel: options.t("closePromptCancel"),
+          tone: "danger",
+        });
+      } finally {
+        confirmingUsageStats = false;
+      }
+      if (!confirmed) return;
+    }
     clearingUsageStats = true;
     try {
       const result = await options.safeInvoke<ConnectionTestResult>("clear_usage_stats", undefined, false);
@@ -87,6 +148,7 @@ export function createPrivacyController(options: PrivacyControllerOptions) {
 
   return {
     get status() { return status; },
+    get refreshing() { return refreshing; },
     get clearingRecentContext() { return clearingRecentContext; },
     get clearingAutoHotwordHistory() { return clearingAutoHotwordHistory; },
     get clearingUsageStats() { return clearingUsageStats; },

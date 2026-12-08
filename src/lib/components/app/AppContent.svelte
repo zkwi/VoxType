@@ -17,6 +17,7 @@
     AudioQualityDiagnostic,
     HotkeyCaptureState,
     LastSessionOutcome,
+    LlmTestStatusTone,
     LocalDataStatus,
     ScreenContextTestResult,
     Section,
@@ -46,9 +47,11 @@
     inputStatusDesc: string;
     requiresAsrAuth: boolean;
     setupRequiredMessage: () => string;
+    activeErrorCode: string | null;
     activeErrorDetail: UserErrorDetail | null;
     activeErrorActions: UserErrorAction[];
     lastSessionOutcome: LastSessionOutcome;
+    recoveryText: string | null;
     lastAudioQualityDiagnostic: AudioQualityDiagnostic | null;
     sessionBusy: boolean;
     snapshotHotkey: string;
@@ -77,6 +80,7 @@
     copyingDiagnosticReport: boolean;
     generatingAutoHotwords: boolean;
     clearingAutoHotwordHistory: boolean;
+    refreshingAutoHotwordStatus: boolean;
     autoHotwordError: string;
     showAutoHotwordDetails: boolean;
     hasLlmApiConfig: boolean;
@@ -87,6 +91,7 @@
     autoHotwordStatusText: string;
     llmApiStatusText: string;
     llmTestStatusText: string;
+    llmTestStatusTone: LlmTestStatusTone;
     llmTestSummary: LlmTestSummary;
     fieldError: (field: string) => string;
     candidateConfidenceLabel: (confidence: number) => string;
@@ -109,7 +114,9 @@
     updateMetaText: () => string;
     historySummaryCards: () => HistorySummaryCard[];
     recentSevenDayDisplayRows: () => HistoryDayRow[];
+    historyHasData: boolean;
     privacyStatus: LocalDataStatus | null;
+    privacyRefreshing: boolean;
     privacyClearingRecentContext: boolean;
     privacyClearingAutoHotwordHistory: boolean;
     privacyClearingUsageStats: boolean;
@@ -119,22 +126,24 @@
     onUserErrorAction: (action: UserErrorAction) => void;
     onCopyLastOutcomeText: (text: string) => Promise<boolean>;
     onClearLastOutcome: () => void;
+    onCopyRecoveryText: () => Promise<boolean>;
+    onClearRecoveryText: () => void | Promise<void>;
     onToggleRecording: () => void;
     onSelectSection: (section: Section) => void;
     onUpdateHotwords: (value: string) => void;
     onTidyHotwords: () => void;
-    onClearHotwords: () => void;
+    onClearHotwords: () => void | Promise<void>;
     onUpdatePromptContext: (value: string) => void;
     onOptionEnabledNotice: (key: SoftConfigNoticeKey, enabled: boolean) => void;
     onRestoreDefaultPrompt: () => void;
     onPreviewFinalPrompt: () => void;
     onOpenLlmApiSettings: () => void;
     onGenerateAutoHotwords: () => void;
-    onClearAutoHotwordHistory: () => void;
-    onRefreshAutoHotwordStatus: () => void;
+    onClearAutoHotwordHistory: () => void | Promise<void>;
+    onRefreshAutoHotwordStatus: (showFeedback?: boolean) => void | Promise<void>;
     onUpdateAcceptedAutoHotwords: (value: string) => void;
     onTidyAcceptedAutoHotwords: () => void;
-    onClearAcceptedAutoHotwords: () => void;
+    onClearAcceptedAutoHotwords: () => void | Promise<void>;
     onApplySelectedAutoHotwords: () => void;
     onScrollToSettingsPanel: (id: string) => void;
     onRefreshSetupStatus: () => void;
@@ -158,7 +167,7 @@
     onDownloadLatestUpdate: () => void;
     onOpenLog: () => void;
     onCopyDiagnosticReport: () => void;
-    onRefreshPrivacyStatus: () => void;
+    onRefreshPrivacyStatus: (showFeedback?: boolean) => void | Promise<void>;
     onOpenRecentContextSettings: () => void;
     onOpenAutoHotwordSettings: () => void;
     onOpenScreenContextSettings: () => void;
@@ -185,9 +194,11 @@
     inputStatusDesc,
     requiresAsrAuth,
     setupRequiredMessage,
+    activeErrorCode,
     activeErrorDetail,
     activeErrorActions,
     lastSessionOutcome,
+    recoveryText,
     lastAudioQualityDiagnostic,
     sessionBusy,
     snapshotHotkey,
@@ -216,6 +227,7 @@
     copyingDiagnosticReport,
     generatingAutoHotwords,
     clearingAutoHotwordHistory,
+    refreshingAutoHotwordStatus,
     autoHotwordError,
     showAutoHotwordDetails,
     hasLlmApiConfig,
@@ -226,6 +238,7 @@
     autoHotwordStatusText,
     llmApiStatusText,
     llmTestStatusText,
+    llmTestStatusTone,
     llmTestSummary,
     fieldError,
     candidateConfidenceLabel,
@@ -248,7 +261,9 @@
     updateMetaText,
     historySummaryCards,
     recentSevenDayDisplayRows,
+    historyHasData,
     privacyStatus,
+    privacyRefreshing,
     privacyClearingRecentContext,
     privacyClearingAutoHotwordHistory,
     privacyClearingUsageStats,
@@ -258,6 +273,8 @@
     onUserErrorAction,
     onCopyLastOutcomeText,
     onClearLastOutcome,
+    onCopyRecoveryText,
+    onClearRecoveryText,
     onToggleRecording,
     onSelectSection,
     onUpdateHotwords,
@@ -321,12 +338,16 @@
     {inputStatusDesc}
     {requiresAsrAuth}
     setupRequiredMessage={setupRequiredMessage()}
+    {activeErrorCode}
     {activeErrorDetail}
     {activeErrorActions}
     {lastSessionOutcome}
+    {recoveryText}
     {lastAudioQualityDiagnostic}
     {onCopyLastOutcomeText}
     {onClearLastOutcome}
+    {onCopyRecoveryText}
+    {onClearRecoveryText}
     {sessionBusy}
     {snapshotHotkey}
     {effectiveHotwordCount}
@@ -360,6 +381,7 @@
     {onScrollToSettingsPanel}
     {generatingAutoHotwords}
     {clearingAutoHotwordHistory}
+    {refreshingAutoHotwordStatus}
     {autoHotwordError}
     {showAutoHotwordDetails}
     {hasLlmApiConfig}
@@ -367,6 +389,7 @@
     {acceptedAutoHotwordCount}
     {selectedAutoHotwordCount}
     {autoHotwordStatusText}
+    {formatNumber}
     {fieldError}
     {candidateConfidenceLabel}
     onUpdateHotwords={onUpdateHotwords}
@@ -389,6 +412,7 @@
   <ApiConfigSection
     bind:config
     {t}
+    {requestedPanel}
     {configExists}
     {setupChecking}
     {setupStatusReady}
@@ -402,6 +426,7 @@
     {hasLlmApiConfig}
     {llmApiStatusText}
     {llmTestStatusText}
+    {llmTestStatusTone}
     {llmTestSummary}
     {fieldError}
     {setupRequiredMessage}
@@ -465,7 +490,9 @@
   <PrivacySection
     bind:config
     {t}
+    {formatNumber}
     status={privacyStatus}
+    refreshingStatus={privacyRefreshing}
     clearingRecentContext={privacyClearingRecentContext}
     clearingAutoHotwordHistory={privacyClearingAutoHotwordHistory}
     clearingUsageStats={privacyClearingUsageStats}
@@ -484,6 +511,9 @@
   <HistorySection
     summaryCards={historySummaryCards()}
     dayRows={recentSevenDayDisplayRows()}
+    hasData={historyHasData}
+    emptyTitle={t("historyEmptyTitle")}
+    emptyDescription={t("historyEmptyDescription", { hotkey: startTriggerText })}
     byDayTitle={t("byDay")}
     byDayDescription={t("lastSevenDays")}
     dateColumnLabel={t("dateColumn")}

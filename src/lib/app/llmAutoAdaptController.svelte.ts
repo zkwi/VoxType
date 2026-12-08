@@ -1,5 +1,5 @@
 import type { CopyKey } from "$lib/i18n";
-import type { AppConfig } from "$lib/types/app";
+import type { AppConfig, LlmTestStatusTone } from "$lib/types/app";
 import {
   hasLlmAdapterTestConfig,
   llmAdapterConfigFingerprint,
@@ -19,6 +19,8 @@ type LlmAutoAdaptControllerOptions = {
   isTesting: () => boolean;
   getTestStatusMessage: () => string;
   setTestStatusMessage: (message: string) => void;
+  getTestStatusTone?: () => LlmTestStatusTone;
+  setTestStatusTone?: (tone: LlmTestStatusTone) => void;
   getTestedFingerprint: () => string;
   setTestedFingerprint: (fingerprint: string) => void;
   runTest: (options?: LlmConfigTestOptions) => Promise<void>;
@@ -47,6 +49,7 @@ export function createLlmAutoAdaptController(options: LlmAutoAdaptControllerOpti
     if (!hasLlmAdapterTestConfig(savedConfig)) {
       options.setTestedFingerprint(fingerprint);
       options.setTestStatusMessage("");
+      options.setTestStatusTone?.("idle");
       lastModelTarget = llmModelTargetFingerprint(savedConfig);
       pendingFingerprint = null;
       return;
@@ -118,11 +121,22 @@ export function createLlmAutoAdaptController(options: LlmAutoAdaptControllerOpti
     return options.getTestStatusMessage();
   }
 
+  function statusTone(): LlmTestStatusTone {
+    const config = options.getConfig();
+    if (!hasLlmAdapterTestConfig(config)) return "idle";
+    if (options.isTesting()) return "testing";
+    if (llmAdapterConfigFingerprint(config) !== options.getTestedFingerprint()) {
+      return "idle";
+    }
+    return options.getTestStatusTone?.() ?? "idle";
+  }
+
   return {
     markLoaded,
     markManualStrategyChange,
     queueAfterSave,
     testManually,
     statusText,
+    statusTone,
   };
 }

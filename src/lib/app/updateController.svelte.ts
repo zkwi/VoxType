@@ -21,7 +21,7 @@ type UpdateControllerOptions = {
   canAutoCheck: () => boolean;
   currentVersion: () => string;
   getStatusMessage: () => string;
-  setStatusMessage: (message: string) => void;
+  setStatusMessage?: (message: string) => void;
   showActionNotice: (message: string, kind: NoticeKind, action?: NoticeAction) => void;
 };
 
@@ -38,7 +38,6 @@ export function createUpdateController(options: UpdateControllerOptions) {
   async function check(manual = true) {
     if (checking) return;
     checking = true;
-    const previousStatus = options.getStatusMessage();
     try {
       const result = await options.safeInvoke<UpdateStatus>("check_for_update", undefined, !manual);
       if (result) {
@@ -54,13 +53,9 @@ export function createUpdateController(options: UpdateControllerOptions) {
                 }
               : undefined;
           options.showActionNotice(updateNoticeMessage(result), result.update_available ? "warning" : "success", updateAction);
-        } else {
-          options.setStatusMessage(previousStatus);
         }
       } else if (manual && options.getStatusMessage()) {
         options.showActionNotice(options.getStatusMessage(), "error");
-      } else {
-        options.setStatusMessage(previousStatus);
       }
     } finally {
       checking = false;

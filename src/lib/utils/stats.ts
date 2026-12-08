@@ -9,10 +9,9 @@ export function formatSeconds(seconds: number) {
   return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 }
 
-export function formatMinutes(seconds: number, language: Language) {
+export function formatMinutes(seconds: number, language: Language, t: Translate) {
   const minutes = seconds <= 0 ? 0 : Math.max(1, Math.round(seconds / 60));
-  if (language === "en") return `${minutes} min`;
-  return `${minutes} ${language === "zh-TW" ? "分鐘" : "分钟"}`;
+  return `${formatNumber(minutes, language)} ${t("unitMinutes")}`;
 }
 
 export function formatNumber(value: number, language: Language) {
@@ -24,10 +23,9 @@ export function formatHours(hours: number) {
   return `${hours.toFixed(1)} h`;
 }
 
-export function formatSavedHours(hours: number, language: Language) {
+export function formatSavedHours(hours: number, t: Translate) {
   const value = hours < 0.05 ? "0" : hours.toFixed(1);
-  if (language === "en") return `${value} h`;
-  return `${value} ${language === "zh-TW" ? "小時" : "小时"}`;
+  return `${value} ${t("unitHours")}`;
 }
 
 export function savedHoursForUsage(usage: UsageStats, charsPerMinute: number) {
@@ -75,12 +73,12 @@ export function historySummaryCards(stats: StatsSnapshot, t: Translate, language
     {
       tone: "green",
       label: t("avgCpm"),
-      value: `${stats.recent_7d.avg_chars_per_minute.toFixed(0)} ${t("perMinute")}`,
+      value: `${numberText(stats.recent_7d.avg_chars_per_minute)} ${t("perMinute")}`,
     },
     {
       tone: "orange",
       label: t("savedTime"),
-      value: formatSavedHours(weeklySaved, language),
+      value: formatSavedHours(weeklySaved, t),
       hint: t("weeklySavedHoursHint"),
     },
   ];
@@ -103,9 +101,9 @@ export function recentSevenDayDisplayRows(
     return {
       day,
       chars: `${formatNumber(usage.total_chars, language)} ${t("chars")}`,
-      duration: formatMinutes(usage.total_seconds, language),
-      speed: `${usage.avg_chars_per_minute.toFixed(0)} ${t("perMinute")}`,
-      saved: formatSavedHours(savedHoursForUsage(usage, charsPerMinute), language),
+      duration: formatMinutes(usage.total_seconds, language, t),
+      speed: `${formatNumber(usage.avg_chars_per_minute, language)} ${t("perMinute")}`,
+      saved: formatSavedHours(savedHoursForUsage(usage, charsPerMinute), t),
     };
   });
 }

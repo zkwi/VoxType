@@ -29,9 +29,11 @@ describe("config persistence state", () => {
     expect(configSaveState({ loaded: true, dirty: false, saving: false, savedRecently: true, lastSaveError: "" })).toBe("saved");
   });
 
-  it("protects closing only when dirty changes have failed to save", () => {
+  it("protects closing while dirty changes are pending, saving, or failed", () => {
     expect(shouldProtectUnsavedChanges(true, "disk is read-only")).toBe(true);
-    expect(shouldProtectUnsavedChanges(true, "")).toBe(false);
-    expect(shouldProtectUnsavedChanges(false, "disk is read-only")).toBe(false);
+    expect(shouldProtectUnsavedChanges(true, "")).toBe(true);
+    expect(shouldProtectUnsavedChanges(false, "", true)).toBe(true);
+    expect(shouldProtectUnsavedChanges(false, "disk is read-only", false)).toBe(false);
+    expect(shouldProtectUnsavedChanges(false, "", false)).toBe(false);
   });
 });

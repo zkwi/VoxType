@@ -118,4 +118,54 @@ describe("setup status", () => {
     expect(pasteMethodLabel("shift_insert", t as never)).toBe("Shift + Insert");
     expect(pasteMethodLabel("ctrl_v", t as never)).toBe("Ctrl + V");
   });
+
+  it("clears stale ASR_AUTH_MISSING warning once credentials are filled", () => {
+    const config = configuredApp();
+    const devices = [{ index: 0, name: "Microphone", is_default: true }];
+    const staleBefore = {
+      ready: false,
+      missing_auth: true,
+      has_audio_device: true,
+      hotkey: config.hotkey,
+      paste_method: config.typing.paste_method,
+      privacy_recent_context_enabled: false,
+      warnings: [
+        { code: "ASR_AUTH_MISSING", level: "blocking" as const, title: "", message: "", action: "asr_auth" },
+      ],
+    };
+
+    const merged = mergeSetupStatusFromConfig(config, staleBefore);
+    expect(merged.ready).toBe(true);
+    expect(merged.missing_auth).toBe(false);
+    expect(merged.warnings).toEqual([]);
+
+    const local = buildLocalSetupStatus(config, devices, staleBefore.warnings);
+    expect(local.warnings).toEqual([]);
+  });
+
+  it("marks the ASR health item as checking (spinner) instead of a warning while testing", () => {
+    const config = configuredApp();
+    const devices = [{ index: 0, name: "Microphone", is_default: true }];
+    const localStatus = buildLocalSetupStatus(config, devices);
+    const t = (key: string) => key;
+
+    const items = buildSetupStatusItems({
+      loading: false,
+      configLoaded: true,
+      config,
+      setupStatus: localStatus,
+      localStatus,
+      audioDevices: devices,
+      asrStatus: "testing",
+      triggerText: "Ctrl + Q",
+      t: t as never,
+    });
+
+    const authItem = items.find((item) => item.action === "asr_auth");
+    expect(authItem).toMatchObject({
+      ok: false,
+      checking: true,
+      value: "setupAsrTesting",
+    });
+  });
 });

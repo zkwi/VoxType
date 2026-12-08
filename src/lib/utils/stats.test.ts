@@ -31,8 +31,12 @@ function snapshot(recent24h: UsageStats, recent7d: UsageStats): StatsSnapshot {
   };
 }
 
-const t = (key: string, values: Record<string, string> = {}) =>
-  key === "savedToday" ? `saved ${values.hours}` : key;
+const t = (key: string, values: Record<string, string> = {}) => {
+  if (key === "savedToday") return `saved ${values.hours}`;
+  if (key === "unitHours") return "小时";
+  if (key === "unitMinutes") return "分钟";
+  return key;
+};
 
 describe("stats utilities", () => {
   it("reports cumulative activity even when both recent windows are empty", () => {
@@ -64,5 +68,25 @@ describe("stats utilities", () => {
 
     const [todayRow] = recentSevenDayDisplayRows(stats, t as never, "zh-CN", 50, () => usage(0, 0));
     expect(todayRow.saved).toBe("2.9 小时");
+  });
+
+  it("formats avg_chars_per_minute with Intl number formatting and localized time units", () => {
+    const stats = snapshot(usage(2_400, 1_234.4), usage(9_600, 1_234.4));
+    const enT = (key: string, values: Record<string, string> = {}) => {
+      if (key === "savedToday") return `saved ${values.hours}`;
+      if (key === "unitHours") return "h";
+      if (key === "unitMinutes") return "min";
+      if (key === "perMinute") return "chars/min";
+      if (key === "chars") return "chars";
+      return key;
+    };
+
+    const cards = historySummaryCards(stats, enT as never, "en", 50);
+    expect(cards[2].value).toBe("1,234 chars/min");
+
+    const [todayRow] = recentSevenDayDisplayRows(stats, enT as never, "en", 50, () => usage(0, 0));
+    expect(todayRow.speed).toBe("1,234 chars/min");
+    expect(todayRow.duration).toBe("2 min");
+    expect(todayRow.saved).toBe("0.8 h");
   });
 });

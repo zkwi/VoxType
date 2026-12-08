@@ -1,7 +1,7 @@
 use super::errors::classify_asr_error;
 use super::output::{
-    emit_error, emit_output_warning, emit_successful_final_text, finish_output_sent_session,
-    handle_empty_transcript, record_successful_transcript_side_effects,
+    emit_error, emit_error_with_recovery, emit_output_warning, emit_successful_final_text,
+    finish_output_sent_session, handle_empty_transcript, record_successful_transcript_side_effects,
     should_hold_overlay_for_output_warning, AsrFinalText, PostPasteSideEffectsConfig,
     ATTENTION_OVERLAY_HOLD,
 };
@@ -183,6 +183,7 @@ pub fn spawn_asr_worker(input: AsrWorkerInput) {
                             generation,
                             text: text.clone(),
                             raw_text: raw_text.map(str::to_string),
+                            recovery_text: None,
                             error: None,
                             error_code: None,
                             warning: llm_warning.clone(),
@@ -207,12 +208,24 @@ pub fn spawn_asr_worker(input: AsrWorkerInput) {
                         } else {
                             "PASTE_FAILED"
                         };
+                        let recovery_text = (!text.trim().is_empty()).then(|| text.clone());
                         if let Some(guard_generation) = session
-                            .reset_generation_from_worker_with_code(
-                                &app, generation, &err, error_code,
+                            .reset_generation_from_worker_with_recovery(
+                                &app,
+                                generation,
+                                &err,
+                                error_code,
+                                recovery_text.clone(),
                             )
                         {
-                            emit_error(&app, &session, guard_generation, error_code, err);
+                            emit_error_with_recovery(
+                                &app,
+                                &session,
+                                guard_generation,
+                                error_code,
+                                err,
+                                recovery_text,
+                            );
                         }
                         return;
                     }
@@ -291,29 +304,58 @@ async fn polish_with_delayed_status(
     session: &SessionController,
     generation: u64,
 ) -> llm_post_edit::PolishOutcome {
-    let config = config.clone();
     let original_text = text.to_string();
+    let Some(skip) = session.begin_post_editing(generation, Some(app)) else {
+        return llm_post_edit::unchanged(&original_text);
+    };
+    let config = config.clone();
     let task_text = original_text.clone();
     let screen_context = screen_context.clone();
-    let mut polish_task =
-        tokio::spawn(
-            async move { llm_post_edit::polish(&config, &task_text, &screen_context).await },
-        );
+    let session_for_overlay = session.clone();
+    let app_for_overlay = app.clone();
+    await_polish_task_with_skip(
+        skip,
+        async move { llm_post_edit::polish(&config, &task_text, &screen_context).await },
+        original_text,
+        POST_EDITING_OVERLAY_DELAY,
+        move || {
+            session_for_overlay.with_current_generation(generation, || {
+                overlay::update_status(
+                    &app_for_overlay,
+                    "post_editing",
+                    overlay::POST_EDITING_TEXT,
+                );
+            });
+        },
+    )
+    .await
+}
 
-    let result = match tokio::time::timeout(POST_EDITING_OVERLAY_DELAY, &mut polish_task).await {
-        Ok(result) => result,
-        Err(_) => {
-            let Some(mut skip) = session.begin_post_editing(generation, Some(app)) else {
-                polish_task.abort();
-                return llm_post_edit::unchanged(&original_text);
-            };
-            overlay::update_status(app, "post_editing", overlay::POST_EDITING_TEXT);
-            match select(
-                Box::pin(async move { skip.wait_for(|skipped| *skipped).await.is_ok() }),
-                &mut polish_task,
-            )
-            .await
-            {
+async fn await_polish_task_with_skip<F, OnDelay>(
+    mut skip: tokio::sync::watch::Receiver<bool>,
+    polish_future: F,
+    original_text: String,
+    overlay_delay: Duration,
+    on_overlay_delay: OnDelay,
+) -> llm_post_edit::PolishOutcome
+where
+    F: std::future::Future<Output = llm_post_edit::PolishOutcome> + Send + 'static,
+    OnDelay: FnOnce(),
+{
+    let mut polish_task = tokio::spawn(polish_future);
+    let mut skip_fut = Box::pin(async move { skip.wait_for(|skipped| *skipped).await.is_ok() });
+    let delay = tokio::time::sleep(overlay_delay);
+    tokio::pin!(delay);
+
+    let result = match select(select(&mut skip_fut, &mut polish_task), delay).await {
+        Either::Left((Either::Left((_, _)), _)) => {
+            polish_task.abort();
+            return llm_post_edit::unchanged(&original_text);
+        }
+        Either::Left((Either::Right((result, _)), _)) => result,
+        Either::Right((_, _)) => {
+            on_overlay_delay();
+            match select(&mut skip_fut, &mut polish_task).await {
                 Either::Left(_) => {
                     polish_task.abort();
                     return llm_post_edit::unchanged(&original_text);
@@ -338,11 +380,17 @@ async fn polish_with_delayed_status(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_worker_runtime, original_for_preview, overlay_warning_status_code,
-        should_run_post_edit,
+        await_polish_task_with_skip, build_worker_runtime, original_for_preview,
+        overlay_warning_status_code, should_run_post_edit,
     };
     use crate::asr::normalize_final_text;
     use crate::config::AppConfig;
+    use crate::llm_post_edit::PolishOutcome;
+    use crate::session::{SessionController, SessionPhase};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
     use std::time::Duration;
 
     #[test]
@@ -411,5 +459,136 @@ mod tests {
         );
         assert_eq!(overlay_warning_status_code(Some("   ")), None);
         assert_eq!(overlay_warning_status_code(None), None);
+    }
+
+    #[test]
+    fn skip_during_overlay_delay_aborts_polish_and_preserves_original_text() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = build_worker_runtime().unwrap();
+        let session = SessionController::default();
+        let generation = 0;
+        let skip = session
+            .begin_post_editing(generation, None)
+            .expect("register post-editing skip");
+        assert_eq!(session.current_state().phase, SessionPhase::PostEditing);
+
+        let overlay_shown = Arc::new(AtomicBool::new(false));
+        let task_dropped = Arc::new(AtomicBool::new(false));
+        let overlay_shown_flag = overlay_shown.clone();
+        let task_dropped_flag = task_dropped.clone();
+        let session_for_toggle = session.clone();
+
+        let outcome = runtime.block_on(async move {
+            let toggle_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let state = session_for_toggle.toggle(None).unwrap();
+                assert_eq!(state.phase, SessionPhase::PostEditing);
+            });
+            let outcome = await_polish_task_with_skip(
+                skip,
+                async move {
+                    let _drop_guard = DropFlag(task_dropped_flag);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    PolishOutcome {
+                        text: "润色结果".to_string(),
+                        warning: None,
+                        warning_code: None,
+                    }
+                },
+                "原始识别文本".to_string(),
+                Duration::from_millis(450),
+                move || {
+                    overlay_shown_flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+            toggle_task.await.unwrap();
+            // 给被 abort 的任务一个调度节拍运行 Drop。
+            tokio::task::yield_now().await;
+            outcome
+        });
+
+        assert_eq!(outcome.text, "原始识别文本");
+        assert!(outcome.warning.is_none());
+        assert!(!overlay_shown.load(Ordering::SeqCst));
+        assert!(task_dropped.load(Ordering::SeqCst));
+        // 热键走的是跳过润色而不是中断重录，generation 仍有效且 begin_pasting 能感知跳过标记。
+        assert!(session.is_current_generation(generation));
+        assert_eq!(session.begin_pasting(generation, None), Some(true));
+    }
+
+    #[test]
+    fn fast_polish_completes_before_overlay_delay_without_flashing_status() {
+        let runtime = build_worker_runtime().unwrap();
+        let session = SessionController::default();
+        let skip = session.begin_post_editing(0, None).unwrap();
+        let overlay_shown = Arc::new(AtomicBool::new(false));
+        let overlay_flag = overlay_shown.clone();
+
+        let outcome = runtime.block_on(await_polish_task_with_skip(
+            skip,
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                PolishOutcome {
+                    text: "润色后文本".to_string(),
+                    warning: None,
+                    warning_code: None,
+                }
+            },
+            "原始识别文本".to_string(),
+            Duration::from_millis(450),
+            move || {
+                overlay_flag.store(true, Ordering::SeqCst);
+            },
+        ));
+
+        assert_eq!(outcome.text, "润色后文本");
+        assert!(!overlay_shown.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn slow_polish_updates_overlay_after_delay_and_supports_skip() {
+        let runtime = build_worker_runtime().unwrap();
+        let session = SessionController::default();
+        let skip = session.begin_post_editing(0, None).unwrap();
+        let overlay_shown = Arc::new(AtomicBool::new(false));
+        let overlay_flag = overlay_shown.clone();
+        let session_for_toggle = session.clone();
+
+        let outcome = runtime.block_on(async move {
+            let toggle_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                session_for_toggle.toggle(None).unwrap();
+            });
+            let outcome = await_polish_task_with_skip(
+                skip,
+                async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    PolishOutcome {
+                        text: "不会用到的润色结果".to_string(),
+                        warning: None,
+                        warning_code: None,
+                    }
+                },
+                "原始识别文本".to_string(),
+                Duration::from_millis(20),
+                move || {
+                    overlay_flag.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+            toggle_task.await.unwrap();
+            outcome
+        });
+
+        assert!(overlay_shown.load(Ordering::SeqCst));
+        assert_eq!(outcome.text, "原始识别文本");
+        assert_eq!(session.begin_pasting(0, None), Some(true));
     }
 }

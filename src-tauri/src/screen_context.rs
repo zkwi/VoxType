@@ -262,7 +262,12 @@ fn run_capture_pipeline<FOcr, FEncode>(
         )),
         Err(err) => app_log::warn(format!("屏幕 OCR 识别失败，已跳过: {}", err)),
     }
-    let _ = ocr_tx.send(ocr_result);
+    if ocr_tx.send(ocr_result).is_err() {
+        if image_tx.is_some() {
+            app_log::info("屏幕上下文接收端已关闭，跳过后续截图编码。");
+        }
+        return;
+    }
 
     if let Some(tx) = image_tx {
         let encoded = run_encode(captured);
@@ -489,17 +494,32 @@ fn screenshot_encode_warning_code(err: &str) -> &'static str {
 
 pub fn test_capture(config: &ScreenContextConfig) -> Result<ScreenContextTestResult, String> {
     let started_at = Instant::now();
-    let image = Arc::new(capture_context_bitmap(config)?);
+    let image = capture_context_bitmap(config)?;
+    run_test_capture_pipeline(
+        &image,
+        config,
+        |img, cfg| recognize_image_context(img, cfg, started_at),
+        |img| encode_screen_image(img, Instant::now()),
+    )
+}
+
+fn run_test_capture_pipeline<FOcr, FEncode>(
+    image: &CapturedImage,
+    config: &ScreenContextConfig,
+    run_ocr: FOcr,
+    run_encode: FEncode,
+) -> Result<ScreenContextTestResult, String>
+where
+    FOcr: FnOnce(&CapturedImage, &ScreenContextConfig) -> Result<ScreenContextSnapshot, String>,
+    FEncode: FnOnce(&CapturedImage) -> Result<EncodedScreenImage, String>,
+{
     let llm_mode = config.llm_mode.clone();
+    // 与生产管线保持一致：同帧先独占执行 Windows OCR，再顺序执行截图缩放与编码并分别计时，
+    // 避免 4K 画面下并行争抢拉高测试页 OCR 耗时。
+    let ocr_result = run_ocr(image, config);
 
     if config.uses_screenshot_for_llm() {
-        let image_for_encode = Arc::clone(&image);
-        let encode_handle =
-            thread::spawn(move || encode_screen_image(&image_for_encode, started_at));
-        let ocr_result = recognize_image_context(&image, config, started_at);
-        let encode_result = encode_handle
-            .join()
-            .unwrap_or_else(|_| Err("屏幕截图编码线程异常结束。".to_string()));
+        let encode_result = run_encode(image);
 
         return match (ocr_result, encode_result) {
             (Ok(recognized), Ok(encoded)) => {
@@ -588,7 +608,7 @@ pub fn test_capture(config: &ScreenContextConfig) -> Result<ScreenContextTestRes
         };
     }
 
-    let recognized = recognize_image_context(&image, config, started_at)?;
+    let recognized = ocr_result?;
     let text_chars = recognized.text.chars().count();
     Ok(ScreenContextTestResult {
         available_languages: recognized.available_languages,
@@ -929,6 +949,10 @@ fn resize_to_max_dimension<'a>(
     Cow::Owned(resize_bgra_box_filter_ref(image, next_width, next_height))
 }
 
+const BOX_FILTER_RECIP_SHIFT: u32 = 22;
+// 当 sampled <= 128 时，255 * sampled * (sampled - 1) < 2^22，定点倒数乘法与整数除法逐字节完全一致且无溢出。
+const BOX_FILTER_MAX_FAST_SAMPLES: usize = 128;
+
 /// 缩小截图时对源区域取平均，而不是最近邻取样。
 ///
 /// 界面文字笔画只有一两个像素宽，最近邻会整笔丢弃，OCR 识别率明显下降：本机实测把
@@ -946,49 +970,102 @@ fn resize_bgra_box_filter_ref(
     let mut resized = vec![0u8; dst_width * dst_height * 4];
     let src_row_bytes = src_width * 4;
 
-    let x_ranges: Vec<(usize, usize)> = (0..dst_width)
+    let mut max_x_count = 1usize;
+    let x_ranges: Vec<(usize, usize, usize)> = (0..dst_width)
         .map(|x| {
             let src_x0 = x * src_width / dst_width;
             let src_x1 = (((x + 1) * src_width).div_ceil(dst_width))
                 .min(src_width)
                 .max(src_x0 + 1);
-            (src_x0, src_x1)
+            let x_count = src_x1 - src_x0;
+            max_x_count = max_x_count.max(x_count);
+            (src_x0, src_x1, x_count)
         })
         .collect();
 
-    for (y, dst_row) in resized.chunks_exact_mut(dst_width * 4).enumerate() {
-        let src_y0 = y * src_height / dst_height;
-        let src_y1 = (((y + 1) * src_height).div_ceil(dst_height))
-            .min(src_height)
-            .max(src_y0 + 1);
-        let y_count = (src_y1 - src_y0) as u32;
+    let mut max_y_count = 1usize;
+    let y_ranges: Vec<(usize, usize, usize)> = (0..dst_height)
+        .map(|y| {
+            let src_y0 = y * src_height / dst_height;
+            let src_y1 = (((y + 1) * src_height).div_ceil(dst_height))
+                .min(src_height)
+                .max(src_y0 + 1);
+            let y_count = src_y1 - src_y0;
+            max_y_count = max_y_count.max(y_count);
+            (src_y0, src_y1, y_count)
+        })
+        .collect();
 
-        let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
-        for (&(src_x0, src_x1), dst_px) in x_ranges.iter().zip(dst_pixels) {
-            let mut sum_b = 0u32;
-            let mut sum_g = 0u32;
-            let mut sum_r = 0u32;
-            let mut sum_a = 0u32;
-            let row_start = src_x0 * 4;
-            let row_end = src_x1 * 4;
-
-            for src_y in src_y0..src_y1 {
-                let row_offset = src_y * src_row_bytes;
-                let span = &image.pixels[row_offset + row_start..row_offset + row_end];
-                let (src_pixels, _) = span.as_chunks::<4>();
-                for px in src_pixels {
-                    sum_b += px[0] as u32;
-                    sum_g += px[1] as u32;
-                    sum_r += px[2] as u32;
-                    sum_a += px[3] as u32;
+    let max_sampled = max_x_count.saturating_mul(max_y_count);
+    let recip_table: Option<Vec<u32>> = (max_sampled <= BOX_FILTER_MAX_FAST_SAMPLES).then(|| {
+        (0..=max_sampled)
+            .map(|sampled| {
+                if sampled == 0 {
+                    0
+                } else {
+                    (1u64 << BOX_FILTER_RECIP_SHIFT).div_ceil(sampled as u64) as u32
                 }
-            }
+            })
+            .collect()
+    });
 
-            let sampled = (y_count * (src_x1 - src_x0) as u32).max(1);
-            dst_px[0] = (sum_b / sampled) as u8;
-            dst_px[1] = (sum_g / sampled) as u8;
-            dst_px[2] = (sum_r / sampled) as u8;
-            dst_px[3] = (sum_a / sampled) as u8;
+    if let Some(recip_table) = recip_table {
+        for (&(src_y0, src_y1, y_count), dst_row) in
+            y_ranges.iter().zip(resized.chunks_exact_mut(dst_width * 4))
+        {
+            let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
+            for (&(src_x0, src_x1, x_count), dst_px) in x_ranges.iter().zip(dst_pixels) {
+                let mut sums = [0u32; 4];
+                let row_start = src_x0 * 4;
+                let row_end = src_x1 * 4;
+
+                for src_y in src_y0..src_y1 {
+                    let row_offset = src_y * src_row_bytes;
+                    let span = &image.pixels[row_offset + row_start..row_offset + row_end];
+                    let (src_pixels, _) = span.as_chunks::<4>();
+                    for px in src_pixels {
+                        sums[0] += px[0] as u32;
+                        sums[1] += px[1] as u32;
+                        sums[2] += px[2] as u32;
+                        sums[3] += px[3] as u32;
+                    }
+                }
+
+                let recip = recip_table[(y_count * x_count).max(1)];
+                dst_px[0] = ((sums[0] * recip) >> BOX_FILTER_RECIP_SHIFT) as u8;
+                dst_px[1] = ((sums[1] * recip) >> BOX_FILTER_RECIP_SHIFT) as u8;
+                dst_px[2] = ((sums[2] * recip) >> BOX_FILTER_RECIP_SHIFT) as u8;
+                dst_px[3] = ((sums[3] * recip) >> BOX_FILTER_RECIP_SHIFT) as u8;
+            }
+        }
+    } else {
+        for (&(src_y0, src_y1, y_count), dst_row) in
+            y_ranges.iter().zip(resized.chunks_exact_mut(dst_width * 4))
+        {
+            let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
+            for (&(src_x0, src_x1, x_count), dst_px) in x_ranges.iter().zip(dst_pixels) {
+                let mut sums = [0u32; 4];
+                let row_start = src_x0 * 4;
+                let row_end = src_x1 * 4;
+
+                for src_y in src_y0..src_y1 {
+                    let row_offset = src_y * src_row_bytes;
+                    let span = &image.pixels[row_offset + row_start..row_offset + row_end];
+                    let (src_pixels, _) = span.as_chunks::<4>();
+                    for px in src_pixels {
+                        sums[0] += px[0] as u32;
+                        sums[1] += px[1] as u32;
+                        sums[2] += px[2] as u32;
+                        sums[3] += px[3] as u32;
+                    }
+                }
+
+                let sampled = (y_count * x_count).max(1) as u32;
+                dst_px[0] = (sums[0] / sampled) as u8;
+                dst_px[1] = (sums[1] / sampled) as u8;
+                dst_px[2] = (sums[2] / sampled) as u8;
+                dst_px[3] = (sums[3] / sampled) as u8;
+            }
         }
     }
 
@@ -1838,6 +1915,82 @@ mod tests {
         );
         assert!(ocr_rx.try_recv().unwrap().is_err());
         assert!(img_rx.try_recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn capture_pipeline_skips_screenshot_encode_when_ocr_receiver_is_dropped() {
+        let dummy = CapturedImage {
+            pixels: vec![0; 4],
+            width: 1,
+            height: 1,
+        };
+        let encode_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (ocr_tx, ocr_rx) = mpsc::channel();
+        let (img_tx, _img_rx) = mpsc::channel();
+        drop(ocr_rx);
+
+        let encode_flag = Arc::clone(&encode_called);
+        run_capture_pipeline(
+            &dummy,
+            ocr_tx,
+            Some(img_tx),
+            |_| Ok(snapshot_with_text("已放弃的会话")),
+            move |_| {
+                encode_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("should not run".to_string())
+            },
+        );
+
+        assert!(!encode_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_capture_pipeline_runs_ocr_before_encode_with_independent_timings() {
+        let dummy = CapturedImage {
+            pixels: vec![0; 4],
+            width: 3840,
+            height: 2160,
+        };
+        let mut config = ScreenContextConfig::default();
+        config.llm_mode = crate::config::SCREEN_CONTEXT_LLM_MODE_SCREENSHOT.to_string();
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let order_ocr = Arc::clone(&order);
+        let order_encode = Arc::clone(&order);
+
+        let result = run_test_capture_pipeline(
+            &dummy,
+            &config,
+            move |_, _| {
+                order_ocr.lock().unwrap().push("ocr");
+                Ok(ScreenContextSnapshot {
+                    text: "VoxType".to_string(),
+                    elapsed_ms: 310,
+                    selected_language: "zh-Hans-CN".to_string(),
+                    available_languages: vec!["zh-Hans-CN".to_string()],
+                    image_width: 2600,
+                    image_height: 1463,
+                })
+            },
+            move |_| {
+                order_encode.lock().unwrap().push("encode");
+                Ok(EncodedScreenImage {
+                    mime_type: "image/jpeg".to_string(),
+                    data_base64: "AAAA".to_string(),
+                    bytes_len: 3,
+                    width: 1600,
+                    height: 900,
+                    source_width: 3840,
+                    source_height: 2160,
+                    elapsed_ms: 19,
+                })
+            },
+        )
+        .expect("serial test capture succeeds");
+
+        assert_eq!(*order.lock().unwrap(), vec!["ocr", "encode"]);
+        assert_eq!(result.elapsed_ms, 310);
+        assert_eq!(result.screenshot_elapsed_ms, Some(19));
+        assert_eq!(result.screenshot_width, Some(1600));
     }
 
     #[test]

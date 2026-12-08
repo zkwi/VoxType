@@ -24,6 +24,10 @@ export function configSaveState(params: {
   return "idle";
 }
 
-export function shouldProtectUnsavedChanges(dirty: boolean, lastSaveError: string) {
-  return dirty && Boolean(lastSaveError.trim());
+export function shouldProtectUnsavedChanges(
+  dirty: boolean,
+  lastSaveError = "",
+  saving = false,
+) {
+  return dirty || saving || (dirty && Boolean(lastSaveError.trim()));
 }

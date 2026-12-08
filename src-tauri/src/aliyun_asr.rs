@@ -67,6 +67,7 @@ enum ProviderSurfaceEvent {
     PartialText(String),
     StableText(String),
     Finished,
+    Failed(String),
 }
 
 #[derive(Debug, Default)]
@@ -109,8 +110,9 @@ impl AliyunFinalGate {
                 error_code,
                 error_message,
             } => {
-                self.failed = Some(friendly_task_failed_error(&error_code, &error_message));
-                None
+                let error = friendly_task_failed_error(&error_code, &error_message);
+                self.failed = Some(error.clone());
+                Some(ProviderSurfaceEvent::Failed(error))
             }
             AliyunServerEvent::Unknown(_) => None,
         }
@@ -258,6 +260,7 @@ pub(crate) async fn recognize_stream(
         }
 
         if !finish_task_sent && audio_pacer.ready_to_send() {
+            let mut send_finish_now = false;
             if let Some(chunk) = pending_audio.pop_front() {
                 let chunk_len = chunk.len();
                 send_ws_message_with_timeout(
@@ -267,11 +270,19 @@ pub(crate) async fn recognize_stream(
                     "发送阿里云 ASR 音频",
                 )
                 .await?;
-                audio_pacer.mark_sent_bytes(
-                    chunk_len,
-                    send_pace_for_queue(audio_input_closed, pending_audio.len()),
-                );
+                if should_send_finish_task_after_chunk(audio_input_closed, pending_audio.is_empty())
+                {
+                    send_finish_now = true;
+                } else {
+                    audio_pacer.mark_sent_bytes(
+                        chunk_len,
+                        send_pace_for_queue(audio_input_closed, pending_audio.len()),
+                    );
+                }
             } else if audio_input_closed {
+                send_finish_now = true;
+            }
+            if send_finish_now {
                 send_finish_task(&mut websocket, &task_id).await?;
                 finish_task_sent = true;
                 final_wait_started = Some(Instant::now());
@@ -314,6 +325,11 @@ pub(crate) async fn recognize_stream(
                         }
                     }
                     ProviderSurfaceEvent::Finished => break,
+                    ProviderSurfaceEvent::Failed(error) => {
+                        app_log::warn(format!("阿里云 ASR 服务端返回 task-failed: {}", error));
+                        close_websocket_quietly(&mut websocket).await;
+                        return Err(error);
+                    }
                     ProviderSurfaceEvent::Started => {}
                 }
             }
@@ -579,6 +595,10 @@ where
     }
 }
 
+fn should_send_finish_task_after_chunk(audio_input_closed: bool, pending_is_empty: bool) -> bool {
+    audio_input_closed && pending_is_empty
+}
+
 fn provider_surface_event_has_activity(
     event: &ProviderSurfaceEvent,
     gate: &AliyunFinalGate,
@@ -600,7 +620,7 @@ fn provider_surface_event_has_activity(
             true
         }
         ProviderSurfaceEvent::Finished => gate.has_final_text(),
-        ProviderSurfaceEvent::Started => false,
+        ProviderSurfaceEvent::Started | ProviderSurfaceEvent::Failed(_) => false,
     }
 }
 
@@ -723,7 +743,7 @@ fn friendly_connection_error(error: &str) -> String {
     {
         "无法连接阿里云 ASR 服务，请检查网络、代理或防火墙设置。".to_string()
     } else {
-        "连接阿里云 ASR 失败，请检查网络环境和阿里云认证配置。".to_string()
+        "连接阿里云 ASR 失败，请检查网络、代理或服务状态后重试。".to_string()
     }
 }
 
@@ -1047,13 +1067,32 @@ mod tests {
             },
             "payload": {"debug": "large internal body"}
         }"#;
-        gate.apply(parse_server_event(failed).unwrap());
+        let surface = gate.apply(parse_server_event(failed).unwrap());
+        let Some(ProviderSurfaceEvent::Failed(surface_error)) = surface else {
+            panic!("task-failed should immediately surface an error event");
+        };
         let error = gate.final_text().unwrap_err();
+        assert_eq!(surface_error, error);
         assert!(error.contains("CLIENT_ERROR"));
         assert!(!error.contains("large internal body"));
         assert!(!error.contains("debug"));
         assert!(!error.contains("sk-test-secret"));
         assert!(error.contains("sk-***"));
+    }
+
+    #[test]
+    fn finish_task_follows_immediately_after_last_audio_chunk() {
+        assert!(should_send_finish_task_after_chunk(true, true));
+        assert!(!should_send_finish_task_after_chunk(true, false));
+        assert!(!should_send_finish_task_after_chunk(false, true));
+        assert!(!should_send_finish_task_after_chunk(false, false));
+    }
+
+    #[test]
+    fn generic_aliyun_connection_error_avoids_auth_false_positive() {
+        let err = friendly_connection_error("HTTP error: 503 Service Unavailable");
+        assert!(err.contains("连接阿里云 ASR 失败"));
+        assert!(!err.contains("认证"));
     }
 
     #[test]

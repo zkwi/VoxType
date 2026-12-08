@@ -12,6 +12,7 @@
   import type { CopyKey, UserErrorDetail } from "$lib/i18n";
   import { savedHoursForUsage } from "$lib/utils/stats";
   import { isAliyunAsrProvider } from "$lib/utils/asrProvider";
+  import { shouldShowSetupAlert } from "$lib/utils/appRouting";
   import { pasteMethodLabel } from "$lib/utils/setupStatus";
   import {
     CalendarDays,
@@ -44,9 +45,11 @@
     inputStatusDesc: string;
     requiresAsrAuth: boolean;
     setupRequiredMessage: string;
+    activeErrorCode: string | null;
     activeErrorDetail: UserErrorDetail | null;
     activeErrorActions: UserErrorAction[];
     lastSessionOutcome: LastSessionOutcome;
+    recoveryText: string | null;
     lastAudioQualityDiagnostic: AudioQualityDiagnostic | null;
     sessionBusy: boolean;
     snapshotHotkey: string;
@@ -66,6 +69,8 @@
     onUserErrorAction: (action: UserErrorAction) => void;
     onCopyLastOutcomeText: (text: string) => Promise<boolean>;
     onClearLastOutcome: () => void;
+    onCopyRecoveryText: () => Promise<boolean>;
+    onClearRecoveryText: () => void | Promise<void>;
     onToggleRecording: () => void;
     onSelectSection: (section: Section) => void;
     onScrollToSettingsPanel: (id: string) => void;
@@ -83,9 +88,11 @@
     inputStatusDesc,
     requiresAsrAuth,
     setupRequiredMessage,
+    activeErrorCode,
     activeErrorDetail,
     activeErrorActions,
     lastSessionOutcome,
+    recoveryText,
     lastAudioQualityDiagnostic,
     sessionBusy,
     snapshotHotkey,
@@ -105,6 +112,8 @@
     onUserErrorAction,
     onCopyLastOutcomeText,
     onClearLastOutcome,
+    onCopyRecoveryText,
+    onClearRecoveryText,
     onToggleRecording,
     onSelectSection,
     onScrollToSettingsPanel,
@@ -136,10 +145,22 @@
   let lastRawOutcomeCopied = $state(false);
   let copyingLastOutcome = $state<"final" | "raw" | null>(null);
   let lastOutcomeCreatedAt = $state<number | null>(null);
+  let recoveryExpanded = $state(false);
+  let recoveryCopied = $state(false);
+  let copyingRecovery = $state(false);
+  let trackedRecoveryText = $state<string | null>(null);
   let visibleAudioQualityDiagnostic = $derived(
     lastAudioQualityDiagnostic?.status === "low_activity" && lastSessionOutcome?.kind === "success"
       ? null
       : lastAudioQualityDiagnostic,
+  );
+  let showSetupAlert = $derived(
+    shouldShowSetupAlert({
+      requiresAsrAuth,
+      inputStatus,
+      hasActiveErrorDetail: Boolean(activeErrorDetail),
+      errorCode: activeErrorCode,
+    }),
   );
 
   $effect(() => {
@@ -150,6 +171,15 @@
       lastOutcomeCopied = false;
       lastRawOutcomeCopied = false;
       copyingLastOutcome = null;
+    }
+  });
+
+  $effect(() => {
+    if (recoveryText !== trackedRecoveryText) {
+      trackedRecoveryText = recoveryText;
+      recoveryExpanded = false;
+      recoveryCopied = false;
+      copyingRecovery = false;
     }
   });
 
@@ -190,6 +220,20 @@
     }
   }
 
+  async function copyRecovery() {
+    const currentText = recoveryText;
+    if (!currentText || copyingRecovery) return;
+    copyingRecovery = true;
+    try {
+      const copied = await onCopyRecoveryText();
+      if (copied && recoveryText === currentText) {
+        recoveryCopied = true;
+      }
+    } finally {
+      if (recoveryText === currentText) copyingRecovery = false;
+    }
+  }
+
   function savedHoursText(usage: UsageStats) {
     return formatHours(savedHoursForUsage(usage, chineseTypingCharsPerMinute)).replace(" h", "");
   }
@@ -220,7 +264,7 @@
 </script>
 
 <section class="voice-card">
-  {#if requiresAsrAuth}
+  {#if showSetupAlert}
     <div class="setup-alert">
       <div>
         <strong>{t("setupRequired")}</strong>
@@ -259,7 +303,12 @@
       </button>
       <div class="voice-copy">
         <div class="hero-status">
-          <span class="hero-dot" class:listening={recording} class:error={inputStatus === "error"}></span>
+          <span
+            class="hero-dot"
+            class:listening={recording}
+            class:busy={sessionBusy && !recording && inputStatus !== "error"}
+            class:error={inputStatus === "error"}
+          ></span>
           <strong>{sessionBusy && inputStatus !== "error" ? t("sessionBusyStatus") : inputStatusLabel}</strong>
         </div>
         <h4>{requiresAsrAuth ? t("authGateTitle") : recording ? t("clickStop") : sessionBusy ? inputStatusLabel : t("clickStart")}</h4>
@@ -292,6 +341,36 @@
     </div>
   </div>
 </section>
+{#if recoveryText}
+  <section class="last-outcome-card recovery-outcome-card" aria-live="polite">
+    <div class="last-outcome-header">
+      <div class="last-outcome-copy">
+        <strong>{t("recoveryTextTitle")}</strong>
+      </div>
+      <div class="last-outcome-actions">
+        <button type="button" class="link-action compact" aria-expanded={recoveryExpanded} onclick={() => (recoveryExpanded = !recoveryExpanded)}>
+          {#if recoveryExpanded}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+          {recoveryExpanded ? t("lastOutcomeHideText") : t("lastOutcomeViewText")}
+        </button>
+        <button type="button" class="link-action compact recovery-copy-action" disabled={copyingRecovery} onclick={copyRecovery}>
+          <Copy size={14} />
+          {copyingRecovery ? t("lastOutcomeCopying") : recoveryCopied ? t("lastOutcomeCopiedShort") : t("recoveryTextCopy")}
+        </button>
+        <button type="button" class="link-action compact clear-action" onclick={onClearRecoveryText}>
+          <Trash2 size={14} />
+          {t("recoveryTextClear")}
+        </button>
+      </div>
+    </div>
+    <p class="last-outcome-description">{t("recoveryTextDescription")}</p>
+    <p class="last-outcome-memory">{t("recoveryTextMemoryHint")}</p>
+    {#if recoveryExpanded}
+      <div class="last-outcome-text recovery-selectable-text">
+        <p>{recoveryText}</p>
+      </div>
+    {/if}
+  </section>
+{/if}
 {#if lastSessionOutcome?.kind === "success"}
   <section class="last-outcome-card success-outcome-card">
     <div class="last-outcome-header">
@@ -356,7 +435,7 @@
     </button>
     <button type="button" onclick={() => onSelectSection("Hotwords")}>
       <span>{t("overviewVocabulary")}</span>
-      <strong>{t("overviewVocabularyValue", { hotwords: formatNumber(effectiveHotwordCount), state: screenContextOverviewLabel })}</strong>
+      <strong>{t(effectiveHotwordCount === 1 ? "overviewVocabularyValueOne" : "overviewVocabularyValue", { hotwords: formatNumber(effectiveHotwordCount), state: screenContextOverviewLabel })}</strong>
     </button>
     <button type="button" onclick={() => onScrollToSettingsPanel("settings-basic-output")}>
       <span>{t("pasteMethod")}</span>
@@ -408,7 +487,7 @@
     <article class="stat-card green">
       <span class="stat-icon"><Zap size={uiCompact ? 16 : 20} /></span>
       <p>{t("inputSpeed")}</p>
-      <strong>{stats.recent_7d.avg_chars_per_minute.toFixed(0)} {t("perMinute")}</strong>
+      <strong>{formatNumber(stats.recent_7d.avg_chars_per_minute)} {t("perMinute")}</strong>
       <small>{t("avgCpm")}</small>
     </article>
     <article class="stat-card orange">
@@ -576,6 +655,26 @@
     gap: 7px;
     background: linear-gradient(180deg, #ffffff 0%, #fbfffd 100%);
     border-color: rgba(16, 185, 129, 0.22);
+  }
+
+  .recovery-outcome-card {
+    background: linear-gradient(180deg, #ffffff 0%, #fffbf2 100%);
+    border-color: rgba(245, 158, 11, 0.34);
+  }
+
+  .link-action.recovery-copy-action {
+    color: #92400e;
+    background: rgba(245, 158, 11, 0.16);
+  }
+
+  .link-action.recovery-copy-action:hover:not(:disabled) {
+    background: rgba(245, 158, 11, 0.24);
+    border-color: rgba(217, 119, 6, 0.26);
+  }
+
+  .recovery-selectable-text {
+    max-height: 140px;
+    user-select: text;
   }
 
   .config-overview {
@@ -832,6 +931,12 @@
 
   .hero-dot.listening {
     background: #ff5a5f;
+    animation: status-blink 1.1s ease-in-out infinite;
+  }
+
+  .hero-dot.busy {
+    background: #93c5fd;
+    box-shadow: 0 0 0 4px rgba(147, 197, 253, 0.28);
     animation: status-blink 1.1s ease-in-out infinite;
   }
 

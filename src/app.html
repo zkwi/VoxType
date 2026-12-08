@@ -5,7 +5,27 @@
     <link rel="icon" type="image/svg+xml" href="%sveltekit.assets%/app-icon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>VoxType</title>
+    <script>
+      (() => {
+        try {
+          if (new URLSearchParams(window.location.search).has("overlay")) {
+            document.documentElement.dataset.voxtypeMode = "overlay";
+          }
+        } catch {
+          // 无法读取查询参数时保持默认启动样式。
+        }
+      })();
+    </script>
     <style>
+      html[data-voxtype-mode="overlay"],
+      html[data-voxtype-mode="overlay"] body {
+        background: transparent !important;
+      }
+
+      html[data-voxtype-mode="overlay"] #boot-fallback {
+        display: none !important;
+      }
+
       #boot-fallback {
         position: fixed;
         inset: 0;
@@ -96,6 +116,18 @@
     </div>
     <script>
       (() => {
+        try {
+          if (new URLSearchParams(window.location.search).has("overlay")) {
+            document.documentElement.dataset.voxtypeMode = "overlay";
+            document.documentElement.style.background = "transparent";
+            document.body.dataset.voxtypeMode = "overlay";
+            document.body.style.background = "transparent";
+            document.getElementById("boot-fallback")?.remove();
+            return;
+          }
+        } catch {
+          // 检测失败时继续执行默认启动兜底逻辑。
+        }
         const copy = {
           en: {
             lang: "en",

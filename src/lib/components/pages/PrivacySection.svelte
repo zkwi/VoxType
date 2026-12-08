@@ -8,12 +8,14 @@
   type Props = {
     config: AppConfig;
     t: Translate;
+    formatNumber: (value: number) => string;
     status: LocalDataStatus | null;
+    refreshingStatus: boolean;
     clearingRecentContext: boolean;
     clearingAutoHotwordHistory: boolean;
     clearingUsageStats: boolean;
     hasLlmApiConfig: boolean;
-    onRefreshStatus: () => void;
+    onRefreshStatus: (showFeedback?: boolean) => void | Promise<void>;
     onOpenLlmApiSettings: () => void;
     onOpenRecentContextSettings: () => void;
     onOpenAutoHotwordSettings: () => void;
@@ -27,7 +29,9 @@
   let {
     config = $bindable<AppConfig>(),
     t,
+    formatNumber,
     status,
+    refreshingStatus,
     clearingRecentContext,
     clearingAutoHotwordHistory,
     clearingUsageStats,
@@ -44,22 +48,29 @@
   }: Props = $props();
 
   onMount(() => {
-    onRefreshStatus();
+    void onRefreshStatus(false);
   });
 
   function entriesCount(count: number | undefined) {
     if (count === undefined) return t("privacyStatusLoading");
-    return t("privacyEntriesCount", { count: String(count) });
+    return t(count === 1 ? "privacyEntriesCountOne" : "privacyEntriesCount", {
+      count: formatNumber(count),
+    });
   }
 
   function entriesCharsCount(count: number | undefined, chars: number | undefined) {
     if (count === undefined || chars === undefined) return t("privacyStatusLoading");
-    return t("privacyEntriesCharsCount", { count: String(count), chars: String(chars) });
+    return t(count === 1 ? "privacyEntriesCharsCountOne" : "privacyEntriesCharsCount", {
+      count: formatNumber(count),
+      chars: formatNumber(chars),
+    });
   }
 
   function statsCount(count: number | undefined) {
     if (count === undefined) return t("privacyStatusLoading");
-    return t("privacyStatsCount", { count: String(count) });
+    return t(count === 1 ? "privacyStatsCountOne" : "privacyStatsCount", {
+      count: formatNumber(count),
+    });
   }
 
   function clearDisabled(isClearing: boolean, count: number | undefined) {
@@ -77,7 +88,14 @@
       <h3>{t("privacyPageTitle")}</h3>
       <p>{t("privacyPageDescription")}</p>
     </div>
-    <button type="button" class="secondary-action" onclick={onRefreshStatus}>{t("privacyRefreshStatus")}</button>
+    <button
+      type="button"
+      class="secondary-action"
+      disabled={refreshingStatus}
+      onclick={() => onRefreshStatus(true)}
+    >
+      {refreshingStatus ? t("refreshingStatus") : t("privacyRefreshStatus")}
+    </button>
   </div>
 
   <section class="form-panel">
@@ -369,18 +387,18 @@
 
   table {
     width: 100%;
-    min-width: 980px;
+    min-width: 820px;
     border-collapse: collapse;
     table-layout: fixed;
     background: #ffffff;
   }
 
   .col-type {
-    width: 12%;
+    width: 13%;
   }
 
   .col-saved {
-    width: 15%;
+    width: 16%;
   }
 
   .col-action {
@@ -388,11 +406,11 @@
   }
 
   .col-location {
-    width: 22%;
+    width: 21%;
   }
 
   .col-upload {
-    width: 32%;
+    width: 31%;
   }
 
   th,
@@ -512,6 +530,8 @@
     font-size: 13px;
     font-weight: 800;
     line-height: 1.2;
+    cursor: pointer;
+    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
   }
 
   .secondary-action {
@@ -519,11 +539,28 @@
     background: #ffffff;
   }
 
+  .secondary-action:hover:not(:disabled) {
+    color: var(--primary);
+    background: #f8fbff;
+    border-color: rgba(47, 128, 237, 0.35);
+  }
+
+  .secondary-action:disabled {
+    cursor: wait;
+    opacity: 0.65;
+  }
+
   .danger-action {
     width: fit-content;
     color: #b42318;
     background: #fff7f7;
     border-color: #fecaca;
+  }
+
+  .danger-action:hover:not(:disabled) {
+    color: #991b1b;
+    background: #fee2e2;
+    border-color: #fca5a5;
   }
 
   .danger-action:disabled {
@@ -544,7 +581,7 @@
     line-height: 1.45;
   }
 
-  @media (max-width: 1120px) {
+  @media (max-width: 1140px) {
     .table-scroll {
       overflow: visible;
       border: 0;

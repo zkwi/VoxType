@@ -4,6 +4,7 @@ import type {
   AsrConnectionStatus,
   AudioDeviceInfo,
   ConnectionTestResult,
+  LlmTestStatusTone,
   LoadedConfig,
   PersistConfigOptions,
   ScreenContextTestResult,
@@ -48,6 +49,7 @@ type SetupControllerOptions = {
   getTestingLlm: () => boolean;
   setTestingLlm: (testing: boolean) => void;
   setLlmTestStatusMessage: (message: string) => void;
+  setLlmTestStatusTone?: (tone: LlmTestStatusTone) => void;
   recordLlmTestResult: (record: Omit<LlmTestRecord, "testedAt">) => void;
   getTestingScreenContext: () => boolean;
   setTestingScreenContext: (testing: boolean) => void;
@@ -82,21 +84,37 @@ export function createSetupController(options: SetupControllerOptions) {
   async function testAsrConfig() {
     if (options.getTestingAsr()) return;
     if (!options.requireAuthFields()) return;
+    const config = clonePlain(options.getConfig());
+    const testedFingerprint = options.asrConfigFingerprint();
     options.setTestingAsr(true);
     options.setAsrConnectionStatus("testing");
     try {
       const result = await options.safeInvoke<ConnectionTestResult>("test_asr_config", {
-        config: clonePlain(options.getConfig()),
+        config,
       });
+      const currentMatchesTested = options.asrConfigFingerprint() === testedFingerprint;
       if (result) {
-        options.setAsrConnectionStatus("tested_ok");
-        options.setAsrTestedConfigFingerprint(options.asrConfigFingerprint());
+        if (currentMatchesTested) {
+          options.setAsrConnectionStatus("tested_ok");
+          options.setAsrTestedConfigFingerprint(testedFingerprint);
+        } else {
+          options.setAsrConnectionStatus("configured_not_tested");
+          options.setAsrTestedConfigFingerprint("");
+        }
         options.setStatusMessage(options.t("asrTestSucceeded"));
         options.notify(options.getStatusMessage(), "success");
       } else if (options.getStatusMessage()) {
-        options.setAsrConnectionStatus("tested_failed");
-        options.setAsrTestedConfigFingerprint(options.asrConfigFingerprint());
+        if (currentMatchesTested) {
+          options.setAsrConnectionStatus("tested_failed");
+          options.setAsrTestedConfigFingerprint(testedFingerprint);
+        } else {
+          options.setAsrConnectionStatus("configured_not_tested");
+          options.setAsrTestedConfigFingerprint("");
+        }
         options.notify(options.getStatusMessage(), "error");
+      } else if (!currentMatchesTested) {
+        options.setAsrConnectionStatus("configured_not_tested");
+        options.setAsrTestedConfigFingerprint("");
       }
     } finally {
       options.setTestingAsr(false);
@@ -115,6 +133,7 @@ export function createSetupController(options: SetupControllerOptions) {
       const startMessage = testOptions.automatic ? options.t("llmAutoTestStarted") : options.t("llmManualTestStarted");
       options.setStatusMessage(startMessage);
       options.setLlmTestStatusMessage(startMessage);
+      options.setLlmTestStatusTone?.("testing");
       const result = await options.safeInvoke<ConnectionTestResult>("test_llm_config", {
         config,
       });
@@ -161,12 +180,14 @@ export function createSetupController(options: SetupControllerOptions) {
         const message = `${baseMessage}${visionNote}`;
         options.setStatusMessage(message);
         options.setLlmTestStatusMessage(message);
+        options.setLlmTestStatusTone?.("success");
         options.notify(message, "success");
       } else {
         options.recordLlmTestResult({ succeeded: false, elapsedMs: null });
         if (options.getStatusMessage()) {
           const message = options.getStatusMessage();
           options.setLlmTestStatusMessage(message);
+          options.setLlmTestStatusTone?.("error");
           options.notify(message, "error");
         }
       }

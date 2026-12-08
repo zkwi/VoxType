@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { copy, userErrorDetails, type Language } from "$lib/i18n";
 import { busyPhaseHintKey } from "$lib/app/VoxTypeController.svelte";
-import { invokeErrorCode, outputWarningText, overlayStatusText } from "$lib/utils/statusCodes";
+import {
+  invokeErrorCode,
+  isOverlayErrorStatusCode,
+  outputWarningText,
+  overlayStatusText,
+} from "$lib/utils/statusCodes";
 
 describe("localized status codes", () => {
   const t = (key: string) => `translated:${key}`;
@@ -41,6 +46,19 @@ describe("localized status codes", () => {
     expect(invokeErrorCode("check_for_update")).toBe("UPDATE_CHECK_FAILED");
     expect(invokeErrorCode("download_and_install_update")).toBe("UPDATE_DOWNLOAD_FAILED");
     expect(invokeErrorCode("get_usage_stats")).toBeNull();
+  });
+
+  it("identifies overlay error status codes while excluding live progress states", () => {
+    expect(isOverlayErrorStatusCode(null)).toBe(false);
+    expect(isOverlayErrorStatusCode("starting")).toBe(false);
+    expect(isOverlayErrorStatusCode("recording")).toBe(false);
+    expect(isOverlayErrorStatusCode("post_editing")).toBe(false);
+    expect(isOverlayErrorStatusCode("PASTE_FAILED")).toBe(true);
+    expect(isOverlayErrorStatusCode("paste_failed")).toBe(true);
+    expect(isOverlayErrorStatusCode("CLIPBOARD_WRITE_FAILED")).toBe(true);
+    expect(isOverlayErrorStatusCode("ASR_CONNECT_TIMEOUT")).toBe(true);
+    expect(isOverlayErrorStatusCode("MIC_DEVICE_NOT_FOUND")).toBe(true);
+    expect(isOverlayErrorStatusCode("EMPTY_TRANSCRIPT")).toBe(true);
   });
 });
 
@@ -100,5 +118,25 @@ describe("3-language i18n accuracy and busy phase copy", () => {
       expect(copy[lang].sessionPostEditingHint).toContain("{hotkey}");
       expect(copy[lang].sessionPostEditingHint).not.toBe(copy[lang].sessionPostEditing);
     }
+  });
+
+  it("keeps zh-TW terminology unified (辨識 / 設定) and provides singular English count copy", () => {
+    const zhTwValues = [
+      ...Object.values(copy["zh-TW"]),
+      ...Object.values(userErrorDetails["zh-TW"]).flatMap((d) => (d ? [d.title, d.cause, d.action] : [])),
+    ];
+
+    for (const text of zhTwValues) {
+      expect(text).not.toMatch(/配置/);
+      expect(text).not.toMatch(/識別(?!符)/);
+    }
+
+    expect(copy.en.setupHealthPendingTitleOne).toBe("{count} step left");
+    expect(copy.en.privacyEntriesCountOne).toBe("{count} entry");
+    expect(copy.en.privacyStatsCountOne).toBe("{count} record");
+    expect(copy.en.autoHotwordsSourceCountOne).toBe("Seen {count} time");
+    expect(copy.en.llmTestHistoryDescriptionOne).toBe("Latest {count} AI connection test");
+    expect(copy.en.unitMinutes).toBe("min");
+    expect(copy.en.unitHours).toBe("h");
   });
 });

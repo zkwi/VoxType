@@ -238,6 +238,11 @@ pub(crate) async fn run_doubao_websocket_session(
                 abort_if_stale_generation(&session, generation, &mut websocket, "豆包").await?;
                 let parsed = protocol::parse_response(&data)?;
                 if !is_success_code(parsed.code) {
+                    app_log::warn(format!(
+                        "豆包 ASR 服务端返回错误: code={}, summary={}",
+                        parsed.code,
+                        summarize_service_error_payload(parsed.payload_msg.as_ref())
+                    ));
                     return Err(friendly_asr_service_error(parsed.code));
                 }
                 let packet_text =
@@ -362,11 +367,47 @@ fn doubao_packet_has_effective_feedback(
     display_changed || final_changed || definite_feedback_seen
 }
 
+/// 仅提取豆包服务端错误包中的非正文元数据字段并脱敏，禁止输出识别正文、热词或密钥。
+fn summarize_service_error_payload(payload_msg: Option<&serde_json::Value>) -> String {
+    let Some(payload) = payload_msg else {
+        return "none".to_string();
+    };
+    let raw = payload
+        .get("error")
+        .or_else(|| payload.get("message"))
+        .or_else(|| payload.get("msg"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if raw.is_empty() {
+        return "none".to_string();
+    }
+    let sanitized = raw
+        .split_whitespace()
+        .take(20)
+        .map(|token| {
+            let lower = token.to_ascii_lowercase();
+            if lower.starts_with("sk-")
+                || lower.contains("apikey")
+                || lower.contains("api_key")
+                || lower.contains("token=")
+                || lower.contains("secret")
+            {
+                "[REDACTED]"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    sanitized.chars().take(120).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         abort_if_stale_generation, doubao_packet_has_effective_feedback,
-        has_changed_non_empty_text, send_ws_message_with_timeout,
+        has_changed_non_empty_text, send_ws_message_with_timeout, summarize_service_error_payload,
     };
     use crate::session::SessionController;
     use futures_util::Sink;
@@ -486,5 +527,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "ASR session expired.");
         assert!(sink.closed);
+    }
+
+    #[test]
+    fn service_error_payload_summary_redacts_secrets_and_ignores_transcript_fields() {
+        let payload = serde_json::json!({
+            "error": "invalid request with sk-live-secret and api_key=abc123",
+            "result": { "text": "绝不能写入日志的识别正文" }
+        });
+        let summary = summarize_service_error_payload(Some(&payload));
+        assert!(summary.contains("invalid request"));
+        assert!(summary.contains("[REDACTED]"));
+        assert!(!summary.contains("sk-live-secret"));
+        assert!(!summary.contains("abc123"));
+        assert!(!summary.contains("绝不能写入日志的识别正文"));
+
+        let transcript_only = serde_json::json!({
+            "result": { "text": "仅含正文不含错误字段" }
+        });
+        assert_eq!(
+            summarize_service_error_payload(Some(&transcript_only)),
+            "none"
+        );
+        assert_eq!(summarize_service_error_payload(None), "none");
     }
 }

@@ -229,6 +229,12 @@ async fn call_openai_compatible_for_hotwords(
     .map_err(|err| generation_error_for_user(&err))?;
 
     let effective_strategy = if result.retried_without_thinking {
+        crate::llm_request_adapter::cache_thinking_fallback_omit_if_auto(
+            base_url,
+            model,
+            &settings.thinking_strategy,
+            true,
+        );
         STRATEGY_OMIT
     } else {
         resolved_strategy

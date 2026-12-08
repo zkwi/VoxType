@@ -1,3 +1,4 @@
+import type { ConfirmRequest } from "$lib/app/confirmController.svelte";
 import type { CopyKey } from "$lib/i18n";
 import type {
   AppConfig,
@@ -32,21 +33,26 @@ type NoticeKind = "success" | "info" | "warning" | "error";
 type AutoHotwordsControllerOptions = {
   getConfig: () => AppConfig;
   t: (key: CopyKey, values?: Record<string, string>) => string;
+  formatNumber?: (value: number) => string;
   fieldError: (field: string) => string;
   effectiveHotwords: () => string[];
   getStatusMessage: () => string;
   setStatusMessage: (message: string) => void;
   showActionNotice: (message: string, kind: NoticeKind) => void;
   safeInvoke: SafeInvoke;
-  canConfirm: () => boolean;
+  requestConfirm?: (request: ConfirmRequest) => Promise<boolean>;
 };
 
 export function createAutoHotwordsController(options: AutoHotwordsControllerOptions) {
   let status = $state<AutoHotwordStatus | null>(null);
+  let refreshingStatus = $state(false);
   let generating = $state(false);
   let clearingHistory = $state(false);
+  let confirmingClearHistory = false;
+  let confirmingClearAccepted = false;
   let candidates = $state<SelectableHotwordCandidate[]>([]);
   let error = $state("");
+  const formatCount = (value: number) => (options.formatNumber ? options.formatNumber(value) : String(value));
 
   function acceptedCount() {
     return countAcceptedAutoHotwords(options.getConfig());
@@ -61,12 +67,23 @@ export function createAutoHotwordsController(options: AutoHotwordsControllerOpti
   }
 
   function statusText() {
-    return formatAutoHotwordStatusText(status, options.t);
+    return formatAutoHotwordStatusText(status, options.t, formatCount);
   }
 
-  async function refreshStatus() {
-    const result = await options.safeInvoke<AutoHotwordStatus>("get_auto_hotword_status", undefined, true);
-    if (result) status = result;
+  async function refreshStatus(showFeedback = false) {
+    if (refreshingStatus) return;
+    refreshingStatus = true;
+    try {
+      const result = await options.safeInvoke<AutoHotwordStatus>("get_auto_hotword_status", undefined, true);
+      if (result) {
+        status = result;
+        if (showFeedback) options.showActionNotice(options.t("statusRefreshed"), "success");
+      } else if (showFeedback) {
+        options.showActionNotice(options.t("statusRefreshFailed"), "error");
+      }
+    } finally {
+      refreshingStatus = false;
+    }
   }
 
   async function generate() {
@@ -86,18 +103,38 @@ export function createAutoHotwordsController(options: AutoHotwordsControllerOpti
       }
 
       candidates = mapGeneratedHotwordCandidates(result.candidates);
-      const message = options.t("autoHotwordsGenerated", { count: String(result.candidates.length) });
+      const count = result.candidates.length;
+      const baseMessage = options.t(
+        count === 1 ? "autoHotwordsGeneratedOne" : "autoHotwordsGenerated",
+        { count: formatCount(count) },
+      );
+      const warning = result.warning?.trim();
+      const message = warning ? `${baseMessage} ${warning}` : baseMessage;
       options.setStatusMessage(message);
-      options.showActionNotice(message, result.candidates.length > 0 ? "success" : "warning");
-      if (result.warning) options.showActionNotice(result.warning, "warning");
+      options.showActionNotice(message, warning || count === 0 ? "warning" : "success");
     } finally {
       generating = false;
     }
   }
 
   async function clearHistory() {
-    if (clearingHistory) return;
-    if (options.canConfirm() && !window.confirm(options.t("autoHotwordsClearConfirm"))) return;
+    if (clearingHistory || confirmingClearHistory) return;
+    if (options.requestConfirm) {
+      confirmingClearHistory = true;
+      let confirmed = false;
+      try {
+        confirmed = await options.requestConfirm({
+          title: options.t("autoHotwordsClearHistory"),
+          body: options.t("autoHotwordsClearConfirm"),
+          confirmLabel: options.t("confirmClearAction"),
+          cancelLabel: options.t("closePromptCancel"),
+          tone: "danger",
+        });
+      } finally {
+        confirmingClearHistory = false;
+      }
+      if (!confirmed) return;
+    }
     clearingHistory = true;
     error = "";
     try {
@@ -127,7 +164,10 @@ export function createAutoHotwordsController(options: AutoHotwordsControllerOpti
       options.effectiveHotwords(),
     );
     config.auto_hotwords.accepted_hotwords = acceptedHotwords;
-    const message = options.t("autoHotwordsApplied", { count: String(added) });
+    const message = options.t(
+      added === 1 ? "autoHotwordsAppliedOne" : "autoHotwordsApplied",
+      { count: formatCount(added) },
+    );
     options.setStatusMessage(message);
     options.showActionNotice(message, added > 0 ? "success" : "warning");
   }
@@ -142,14 +182,31 @@ export function createAutoHotwordsController(options: AutoHotwordsControllerOpti
     options.showActionNotice(options.t("autoHotwordsAcceptedTidied"), "success");
   }
 
-  function clearAccepted() {
-    if (options.canConfirm() && !window.confirm(options.t("autoHotwordsAcceptedClearConfirm"))) return;
+  async function clearAccepted() {
+    if (acceptedCount() === 0 || confirmingClearAccepted) return;
+    if (options.requestConfirm) {
+      confirmingClearAccepted = true;
+      let confirmed = false;
+      try {
+        confirmed = await options.requestConfirm({
+          title: options.t("autoHotwordsAcceptedClear"),
+          body: options.t("autoHotwordsAcceptedClearConfirm"),
+          confirmLabel: options.t("confirmClearAction"),
+          cancelLabel: options.t("closePromptCancel"),
+          tone: "danger",
+        });
+      } finally {
+        confirmingClearAccepted = false;
+      }
+      if (!confirmed) return;
+    }
     options.getConfig().auto_hotwords.accepted_hotwords = [];
     options.showActionNotice(options.t("autoHotwordsAcceptedCleared"), "success");
   }
 
   return {
     get status() { return status; },
+    get refreshingStatus() { return refreshingStatus; },
     get generating() { return generating; },
     get clearingHistory() { return clearingHistory; },
     get candidates() { return candidates; },

@@ -1,4 +1,4 @@
-use crate::{audio, config, overlay, session};
+use crate::{app_log, audio, config, overlay, session, text_output};
 use session::SessionController;
 use tauri::{AppHandle, State};
 
@@ -47,4 +47,31 @@ pub(crate) fn toggle_recording(
     session: State<'_, SessionController>,
 ) -> Result<session::SessionState, String> {
     session.toggle(Some(app))
+}
+
+#[tauri::command]
+pub(crate) fn clear_recovery_text(
+    app: AppHandle,
+    session: State<'_, SessionController>,
+) -> Result<(), String> {
+    if session.clear_recovery_text(Some(&app)) {
+        app_log::info("已清空内存中的临时恢复文本");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn copy_recovery_text(session: State<'_, SessionController>) -> Result<bool, String> {
+    let Some(text) = session.recovery_text() else {
+        return Ok(false);
+    };
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    text_output::copy_text_to_clipboard(&text)?;
+    app_log::info(format!(
+        "临时恢复文本已重新复制到剪贴板: chars={}",
+        text.chars().count()
+    ));
+    Ok(true)
 }

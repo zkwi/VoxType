@@ -12,12 +12,17 @@ export function showAutoHotwordDetails(config: AppConfig, fieldError: (field: st
   );
 }
 
-export function autoHotwordStatusText(status: AutoHotwordStatus | null, t: Translate) {
+export function autoHotwordStatusText(
+  status: AutoHotwordStatus | null,
+  t: Translate,
+  formatNumber: (value: number) => string = String,
+) {
   if (!status) return t("autoHotwordsStatusUnknown");
-  return t("autoHotwordsStatus", {
-    entries: String(status.entry_count),
-    chars: String(status.total_chars),
-    max: String(status.max_history_chars),
+  const key = status.entry_count === 1 ? "autoHotwordsStatusOne" : "autoHotwordsStatus";
+  return t(key, {
+    entries: formatNumber(status.entry_count),
+    chars: formatNumber(status.total_chars),
+    max: formatNumber(status.max_history_chars),
   });
 }
 

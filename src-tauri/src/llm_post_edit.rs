@@ -7,14 +7,15 @@ use crate::{
         send_chat_with_thinking_fallback, send_chat_without_thinking_fallback, ChatJsonResult,
     },
     llm_request_adapter::{
-        apply_thinking_strategy, effective_thinking_strategy, get_cached_model_capability,
-        get_cached_model_vision_support, is_dashscope, is_thinking_only_model,
-        is_unsupported_image_error, is_valid_thinking_strategy, mark_model_reasoning_truncation,
-        mark_model_vision_unsupported, parse_model_reasoning_profile, parse_model_vision_support,
-        should_probe_models_capability, store_cached_model_capability,
-        store_cached_model_vision_support, strategy_uses_reasoning_tokens,
-        thinking_strategy_candidates, CachedModelCapability, STRATEGY_AUTO,
-        STRATEGY_DASHSCOPE_ENABLE_THINKING, STRATEGY_OMIT, STRATEGY_OPENROUTER_REASONING_LOW,
+        apply_thinking_strategy, cache_thinking_fallback_omit_if_auto, effective_thinking_strategy,
+        get_cached_model_capability, get_cached_model_vision_support, is_dashscope,
+        is_thinking_only_model, is_unsupported_image_error, is_valid_thinking_strategy,
+        mark_model_reasoning_truncation, mark_model_vision_unsupported,
+        parse_model_reasoning_profile, parse_model_vision_support, should_probe_models_capability,
+        store_cached_model_capability, store_cached_model_vision_support,
+        strategy_uses_reasoning_tokens, thinking_strategy_candidates, CachedModelCapability,
+        STRATEGY_AUTO, STRATEGY_DASHSCOPE_ENABLE_THINKING, STRATEGY_OMIT,
+        STRATEGY_OPENROUTER_REASONING_LOW,
     },
     screen_context::PostEditScreenContext,
 };
@@ -293,6 +294,17 @@ async fn execute_polish_with_headroom_retry(
     .await?;
 
     let effective_strategy = if chat_result.retried_without_thinking {
+        if cache_thinking_fallback_omit_if_auto(
+            base_url,
+            model,
+            &config.llm_post_edit.thinking_strategy,
+            true,
+        ) {
+            app_log::info(format!(
+                "LLM thinking fallback cached as omit for auto strategy: model={}",
+                model
+            ));
+        }
         STRATEGY_OMIT
     } else {
         resolved_strategy
@@ -594,6 +606,10 @@ pub(crate) async fn resolve_runtime_thinking_profile(
     } else if configured_strategy == STRATEGY_AUTO {
         match cached_capability {
             Some(CachedModelCapability::Known(profile)) => profile.preferred_strategy,
+            Some(CachedModelCapability::Unknown {
+                fallback_omit: true,
+                ..
+            }) => STRATEGY_OMIT,
             _ => effective_thinking_strategy(base_url, model, configured_strategy),
         }
     } else {
@@ -623,6 +639,7 @@ pub(crate) async fn probe_models_capability(
             ));
             let capability = CachedModelCapability::Unknown {
                 observed_reasoning_truncation: false,
+                fallback_omit: false,
             };
             store_cached_model_capability(base_url, model, capability);
             return Some(capability);
@@ -647,6 +664,7 @@ pub(crate) async fn probe_models_capability(
             ));
             CachedModelCapability::Unknown {
                 observed_reasoning_truncation: false,
+                fallback_omit: false,
             }
         }
     };
@@ -712,6 +730,9 @@ async fn run_connection_test_attempt(
         Ok(result) if has_connection_test_output(&result.value) => {
             let elapsed_ms = elapsed_millis(started_at);
             let thinking_strategy = if result.retried_without_thinking {
+                if !manual_strategy {
+                    cache_thinking_fallback_omit_if_auto(base_url, model, STRATEGY_AUTO, true);
+                }
                 STRATEGY_OMIT
             } else {
                 candidate
