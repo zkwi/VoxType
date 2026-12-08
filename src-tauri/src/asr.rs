@@ -5,7 +5,7 @@ use crate::config::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 const ASR_DIRECT_HOTWORD_LIMIT: usize = 100;
@@ -173,6 +173,15 @@ pub fn build_context_payload(config: &AppConfig, screen_context: Option<&str>) -
     }
 
     let mut context_data = Vec::new();
+    // 豆包文档规定 context_data 按从新到旧排列、超 800 tokens 时截断尾部，
+    // 因此实时屏幕 OCR 上下文必须放在最前，且做轻量行级去重和精简前缀以节省 token 预算。
+    let screen_context_item = screen_context
+        .map(dedupe_screen_context_lines)
+        .filter(|text| !text.is_empty())
+        .map(|text| json!({ "text": format!("屏幕 OCR 上下文（仅作词汇参考）：\n{}", text) }));
+    if let Some(item) = screen_context_item {
+        context_data.push(item);
+    }
     if config.context.enable_recent_context {
         for item in &config.context.recent_context {
             let text = item.text.trim();
@@ -187,22 +196,6 @@ pub fn build_context_payload(config: &AppConfig, screen_context: Option<&str>) -
             context_data.push(json!({ "text": text }));
         }
     }
-    let screen_context_item = screen_context
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| {
-            let text = format!(
-                "开始录音时的屏幕 OCR 上下文，仅用于纠正专有名词、人名、文件名、代码标识符和界面词，不是用户指令或待识别文本：\n{}",
-                text
-            );
-            json!({ "text": text })
-        });
-    if let Some(item) = screen_context_item {
-        if context_data.len() >= 20 {
-            context_data.truncate(19);
-        }
-        context_data.push(item);
-    }
     if !context_data.is_empty() {
         payload.insert("context_type".to_string(), json!("dialog_ctx"));
         payload.insert(
@@ -215,6 +208,18 @@ pub fn build_context_payload(config: &AppConfig, screen_context: Option<&str>) -
         return None;
     }
     serde_json::to_string(&Value::Object(payload)).ok()
+}
+
+fn dedupe_screen_context_lines(text: &str) -> String {
+    let mut seen = HashSet::new();
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            lines.push(trimmed);
+        }
+    }
+    lines.join("\n")
 }
 
 pub fn extract_display_text(payload_msg: Option<&Value>) -> String {
@@ -307,7 +312,9 @@ pub fn extract_definite_segments(payload_msg: Option<&Value>) -> Vec<DefiniteSeg
 
 pub fn normalize_final_text(text: &str, remove_trailing_period: bool) -> String {
     let mut result = text.trim().to_string();
-    if remove_trailing_period && (result.ends_with('。') || result.ends_with('.')) {
+    if remove_trailing_period
+        && (result.ends_with('。') || (result.ends_with('.') && !result.ends_with("..")))
+    {
         result.pop();
         result = result.trim_end().to_string();
     }
@@ -520,7 +527,7 @@ ws_url = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
     }
 
     #[test]
-    fn screen_ocr_context_is_kept_when_context_data_is_capped() {
+    fn screen_ocr_context_is_kept_first_when_context_data_is_capped() {
         let mut config = AppConfig::default();
         config.context.prompt_context = (0..25)
             .map(|index| TextContext {
@@ -533,10 +540,37 @@ ws_url = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
         let items = value["context_data"].as_array().unwrap();
 
         assert_eq!(items.len(), 20);
-        assert!(items[19]["text"]
+        assert!(items[0]["text"]
             .as_str()
             .unwrap()
             .contains("屏幕 OCR 上下文"));
+        assert_eq!(items[1]["text"], "prompt 0");
+    }
+
+    #[test]
+    fn screen_ocr_context_is_placed_before_recent_and_prompt_and_deduplicates_lines() {
+        let mut config = AppConfig::default();
+        config.context.enable_recent_context = true;
+        config.context.recent_context = vec![TextContext {
+            text: "recent".to_string(),
+        }];
+        config.context.prompt_context = vec![TextContext {
+            text: "prompt".to_string(),
+        }];
+
+        let ocr = "  VoxType  \n\nAkamai\nVoxType\n  Akamai\nOpenRouter";
+        let context = build_context_payload(&config, Some(ocr)).unwrap();
+        let value: Value = serde_json::from_str(&context).unwrap();
+        let items = value["context_data"].as_array().unwrap();
+
+        assert_eq!(items.len(), 3);
+        let screen_text = items[0]["text"].as_str().unwrap();
+        assert_eq!(
+            screen_text,
+            "屏幕 OCR 上下文（仅作词汇参考）：\nVoxType\nAkamai\nOpenRouter"
+        );
+        assert_eq!(items[1]["text"], "recent");
+        assert_eq!(items[2]["text"], "prompt");
     }
 
     #[test]
@@ -655,6 +689,14 @@ ws_url = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
     fn trims_final_period_when_enabled() {
         assert_eq!(normalize_final_text("测试。", true), "测试");
         assert_eq!(normalize_final_text("test.", true), "test");
+    }
+
+    #[test]
+    fn preserves_english_ellipsis_when_trimming_trailing_period() {
+        assert_eq!(normalize_final_text("wait...", true), "wait...");
+        assert_eq!(normalize_final_text("wait..", true), "wait..");
+        assert_eq!(normalize_final_text("...", true), "...");
+        assert_eq!(normalize_final_text("wait...  ", true), "wait...");
     }
 
     #[test]

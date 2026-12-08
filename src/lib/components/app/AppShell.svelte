@@ -28,6 +28,7 @@
     selectedSection: Section;
     language: Language;
     recording: boolean;
+    sessionBusy: boolean;
     configSaveState: ConfigSaveState;
     configSaveError: string;
     inputStatus: string;
@@ -56,6 +57,7 @@
     selectedSection,
     language,
     recording,
+    sessionBusy,
     configSaveState,
     configSaveError,
     inputStatus,
@@ -193,9 +195,14 @@
           {@render micStatus()}
         </button>
       {:else}
-        <section class:error={inputStatus === "error"} class:listening={recording} class="bridge-card">
+        <section class:error={inputStatus === "error"} class:listening={recording || sessionBusy} class="bridge-card">
           <div class="bridge-top">
-            <span class="pulse" class:recording class:error={inputStatus === "error"}></span>
+            <span
+              class="pulse"
+              class:recording
+              class:busy={sessionBusy && !recording && inputStatus !== "error"}
+              class:error={inputStatus === "error"}
+            ></span>
             <span>{inputStatusLabel}</span>
           </div>
           <div class:active={recording} class="mic-line">
@@ -684,6 +691,12 @@
   .pulse.recording {
     background: var(--primary);
     box-shadow: 0 0 0 6px rgba(47, 128, 237, 0.14);
+  }
+
+  .pulse.busy {
+    background: #3b82f6;
+    box-shadow: 0 0 0 6px rgba(59, 130, 246, 0.18);
+    animation: save-pulse 1.1s ease-in-out infinite;
   }
 
   .pulse.error {

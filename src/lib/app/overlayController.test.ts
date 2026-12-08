@@ -147,4 +147,48 @@ describe("overlay controller layout caching and font guard", () => {
 
     controller.dispose();
   });
+
+  it("relaxes double-line min font size to 12px for PASTE_FAILED and ASR errors in short overlay windows", () => {
+    stubOverlayDom();
+    const config = structuredClone(fallbackConfig);
+    const controller = createOverlayController({
+      getConfig: () => config,
+      updateUi: (ui) => {
+        config.ui = { ...config.ui, ...ui };
+      },
+      isOverlay: () => true,
+      isRecording: () => false,
+      getAudioLevel: () => 0,
+      safeInvoke: async () => null,
+      t: (key) =>
+        key === "overlayStatusPasteFailed"
+          ? "粘贴失败，文本已复制，可手动 Ctrl+V。"
+          : key === "overlayStatusAsrConnectTimeout"
+            ? "连接识别服务超时，请检查网络后重试。"
+            : key,
+    });
+
+    // Short high-DPI window where 14px cannot fit 2 lines (32px height -> max 2-line font is 12px)
+    controller.textElement = { clientWidth: 210, clientHeight: 32 } as unknown as HTMLDivElement;
+
+    controller.applyPayload({
+      text: "fallback",
+      status_code: "PASTE_FAILED",
+    });
+
+    expect(controller.mode).toBe("double");
+    expect(controller.fontSize).toBe(12);
+    expect(controller.displayLines.join("")).toContain("Ctrl+V");
+
+    controller.applyPayload({
+      text: "fallback",
+      status_code: "ASR_CONNECT_TIMEOUT",
+    });
+
+    expect(controller.mode).toBe("double");
+    expect(controller.fontSize).toBe(12);
+    expect(controller.displayLines.join("")).toBe("连接识别服务超时，请检查网络后重试。");
+
+    controller.dispose();
+  });
 });

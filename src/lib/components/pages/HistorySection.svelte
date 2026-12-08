@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { BarChart3 } from "lucide-svelte";
+
   export type HistorySummaryTone = "blue" | "purple" | "green" | "orange";
 
   export type HistorySummaryCard = {
@@ -19,6 +21,9 @@
   type Props = {
     summaryCards: HistorySummaryCard[];
     dayRows: HistoryDayRow[];
+    hasData?: boolean;
+    emptyTitle?: string;
+    emptyDescription?: string;
     byDayTitle: string;
     byDayDescription: string;
     dateColumnLabel: string;
@@ -31,6 +36,9 @@
   let {
     summaryCards,
     dayRows,
+    hasData = true,
+    emptyTitle = "",
+    emptyDescription = "",
     byDayTitle,
     byDayDescription,
     dateColumnLabel,
@@ -59,24 +67,34 @@
       <h3>{byDayTitle}</h3>
       <p>{byDayDescription}</p>
     </div>
-    <div class="day-list">
-      <div class="day-list-head">
-        <span>{dateColumnLabel}</span>
-        <span>{inputCharsLabel}</span>
-        <span>{voiceDurationLabel}</span>
-        <span>{averageSpeedLabel}</span>
-        <span>{savedTimeLabel}</span>
+    {#if !hasData}
+      <div class="history-empty-state" role="status">
+        <span class="history-empty-icon" aria-hidden="true"><BarChart3 size={20} /></span>
+        <div>
+          <strong>{emptyTitle}</strong>
+          <p>{emptyDescription}</p>
+        </div>
       </div>
-      {#each dayRows as day}
-        <article>
-          <span data-label={dateColumnLabel}>{day.day}</span>
-          <strong class="metric-cell" data-label={inputCharsLabel}>{day.chars}</strong>
-          <span class="duration-cell" data-label={voiceDurationLabel}>{day.duration}</span>
-          <span class="metric-cell muted" data-label={averageSpeedLabel}>{day.speed}</span>
-          <strong class="metric-cell" data-label={savedTimeLabel}>{day.saved}</strong>
-        </article>
-      {/each}
-    </div>
+    {:else}
+      <div class="day-list">
+        <div class="day-list-head">
+          <span>{dateColumnLabel}</span>
+          <span>{inputCharsLabel}</span>
+          <span>{voiceDurationLabel}</span>
+          <span>{averageSpeedLabel}</span>
+          <span>{savedTimeLabel}</span>
+        </div>
+        {#each dayRows as day}
+          <article>
+            <span data-label={dateColumnLabel}>{day.day}</span>
+            <strong class="metric-cell" data-label={inputCharsLabel}>{day.chars}</strong>
+            <span class="duration-cell" data-label={voiceDurationLabel}>{day.duration}</span>
+            <span class="metric-cell muted" data-label={averageSpeedLabel}>{day.speed}</span>
+            <strong class="metric-cell" data-label={savedTimeLabel}>{day.saved}</strong>
+          </article>
+        {/each}
+      </div>
+    {/if}
   </section>
 </section>
 
@@ -152,6 +170,41 @@
 
   .daily-panel {
     min-width: 0;
+  }
+
+  .history-empty-state {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 18px 16px;
+    background: #f8fbff;
+    border: 1px dashed #c8dbf0;
+    border-radius: 12px;
+  }
+
+  .history-empty-icon {
+    display: grid;
+    width: 40px;
+    height: 40px;
+    place-items: center;
+    color: var(--primary);
+    background: #eaf3ff;
+    border-radius: 10px;
+  }
+
+  .history-empty-state strong {
+    display: block;
+    color: var(--text-main);
+    font-size: 14px;
+    font-weight: 800;
+  }
+
+  .history-empty-state p {
+    margin: 4px 0 0;
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.5;
   }
 
   .day-list {

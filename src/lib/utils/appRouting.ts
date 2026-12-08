@@ -1,6 +1,6 @@
 import type { CopyKey, Language, UserErrorDetail } from "$lib/i18n";
 import { userErrorDetails } from "$lib/i18n";
-import type { AppConfig, LoadedConfig, Section } from "$lib/types/app";
+import type { AppConfig, LoadedConfig, Section, SessionPhase } from "$lib/types/app";
 import type { SetupStatus } from "$lib/utils/setupStatus";
 import { hasAsrProviderConfig } from "$lib/utils/asrProvider";
 import { hasLlmAdapterTestConfig } from "$lib/utils/llmConfig";
@@ -61,7 +61,38 @@ export function settingsPanelForSetupAction(action: string) {
   return "settings-output";
 }
 
-export function isConfigError(message: string) {
+export function isConfigErrorCode(code: string | null | undefined) {
+  return code === "CONFIG_MISSING" || code === "ASR_AUTH_MISSING";
+}
+
+export function isLlmConfigErrorCode(code: string | null | undefined) {
+  return Boolean(code?.startsWith("LLM_"));
+}
+
+export function isSessionErrorState(phase: SessionPhase, errorCode?: string | null) {
+  return phase === "failed" || Boolean(errorCode);
+}
+
+export function shouldShowSetupAlert(params: {
+  requiresAsrAuth: boolean;
+  inputStatus: "idle" | "listening" | "error";
+  hasActiveErrorDetail: boolean;
+  errorCode: string | null | undefined;
+}) {
+  if (!params.requiresAsrAuth) return false;
+  if (
+    params.inputStatus === "error" &&
+    params.hasActiveErrorDetail &&
+    isConfigErrorCode(params.errorCode)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isConfigError(message: string, code?: string | null) {
+  if (isConfigErrorCode(code)) return true;
+  if (code) return false;
   return (
     message.includes("ASR 未配置") ||
     message.includes("config.toml") ||
@@ -70,6 +101,7 @@ export function isConfigError(message: string) {
     message.includes("豆包 ASR 认证") ||
     message.includes("豆包 ASR Key") ||
     message.includes("阿里云 ASR") ||
+    message.includes("阿里雲 ASR") ||
     message.includes("Workspace ID") ||
     message.includes("Doubao ASR") ||
     message.includes("App Key") ||
@@ -78,7 +110,9 @@ export function isConfigError(message: string) {
   );
 }
 
-export function isLlmConfigError(message: string) {
+export function isLlmConfigError(message: string, code?: string | null) {
+  if (isLlmConfigErrorCode(code)) return true;
+  if (code) return false;
   const lower = message.toLowerCase();
   return (
     message.includes("大模型") ||
@@ -99,11 +133,11 @@ export function userErrorDetail(
 ): UserErrorDetail {
   const matchedDetail = code ? userErrorDetails[language][code] : undefined;
   if (matchedDetail) return matchedDetail;
-  if (isConfigError(fallback)) return userErrorDetails[language].ASR_AUTH_MISSING;
-  if (fallback.includes("剪贴板") || fallback.toLowerCase().includes("clipboard")) {
+  if (isConfigError(fallback, code)) return userErrorDetails[language].ASR_AUTH_MISSING;
+  if (fallback.includes("剪贴板") || fallback.includes("剪貼簿") || fallback.toLowerCase().includes("clipboard")) {
     return userErrorDetails[language].CLIPBOARD_WRITE_FAILED;
   }
-  if (fallback.includes("麦克风") || fallback.toLowerCase().includes("microphone")) {
+  if (fallback.includes("麦克风") || fallback.includes("麥克風") || fallback.toLowerCase().includes("microphone")) {
     return userErrorDetails[language].MIC_START_FAILED;
   }
   return {
@@ -124,48 +158,27 @@ export function userErrorMessage(
   return `${detail.title}${separator}${detail.action}`;
 }
 
-export function isErrorStatus(message: string) {
-  return (
-    isConfigError(message) ||
-    message.includes("连接豆包 ASR 超时") ||
-    message.includes("无法连接豆包 ASR") ||
-    message.includes("连接豆包 ASR 失败") ||
-    message.includes("豆包 ASR 连接已结束") ||
-    message.includes("豆包 ASR 连接已中断") ||
-    message.includes("豆包 ASR 服务返回错误码") ||
-    message.includes("连接阿里云 ASR 超时") ||
-    message.includes("无法连接阿里云 ASR") ||
-    message.includes("连接阿里云 ASR 失败") ||
-    message.includes("阿里云 ASR 连接已结束") ||
-    message.includes("阿里云 ASR 连接已中断") ||
-    message.includes("阿里云 ASR 服务返回错误") ||
-    message.includes("开机自启动设置失败") ||
-    message.includes("启动录音失败") ||
-    message.includes("麦克风采集异常")
-  );
-}
-
 export function shouldOpenSettingsForError(message: string, code?: string | null) {
   return (
     code === "CONFIG_MISSING" ||
     code === "ASR_AUTH_MISSING" ||
     code === "MIC_DEVICE_NOT_FOUND" ||
     code === "MIC_STREAM_FAILED" ||
-    isConfigError(message) ||
-    isLlmConfigError(message)
+    isConfigError(message, code) ||
+    isLlmConfigError(message, code)
   );
 }
 
 export function settingsPanelForError(message: string, code?: string | null) {
   if (
     code === "MIC_DEVICE_NOT_FOUND" ||
+    code === "MIC_START_FAILED" ||
     code === "MIC_STREAM_FAILED" ||
-    message.includes("麦克风") ||
-    message.toLowerCase().includes("microphone")
+    (!code && (message.includes("麦克风") || message.includes("麥克風") || message.toLowerCase().includes("microphone")))
   ) {
     return "settings-audio";
   }
-  if (isLlmConfigError(message)) {
+  if (isLlmConfigError(message, code)) {
     return "settings-llm-api";
   }
   return "settings-auth";

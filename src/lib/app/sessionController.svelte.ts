@@ -28,7 +28,7 @@ type SessionControllerOptions = {
   shouldOpenSettingsForError: (message: string, code?: string | null) => boolean;
   scrollToSettingsPanel: (panelId: string) => void;
   settingsPanelForError: (message: string, code?: string | null) => string;
-  isConfigError: (message: string) => boolean;
+  isConfigError: (message: string, code?: string | null) => boolean;
   sessionPhaseMessage: (phase: SessionPhase) => string;
   scheduleSucceededIdleHint: () => void;
   getPhase: () => SessionPhase;
@@ -36,6 +36,7 @@ type SessionControllerOptions = {
   setPhase: (value: SessionPhase) => void;
   setErrorCode: (value: string | null | undefined) => void;
   setLastOutcome: (value: LastSessionOutcome) => void;
+  setRecoveryText?: (value: string | null) => void;
   setLastAudioQualityDiagnostic: (value: null) => void;
   setAudioLevel: (value: number) => void;
   setStatusMessage: (value: string) => void;
@@ -52,6 +53,7 @@ export function createSessionController(options: SessionControllerOptions) {
     if (isBusy()) return;
     if (!recording) {
       options.clearSensitivePreviews();
+      options.setRecoveryText?.(null);
       options.setLastAudioQualityDiagnostic(null);
     }
     const result = await options.safeInvoke<SessionState>("toggle_recording");
@@ -65,7 +67,14 @@ export function createSessionController(options: SessionControllerOptions) {
     options.setErrorCode(state.error_code);
     if (shouldClearSensitivePreviewsForPhase(phase)) {
       options.clearSensitivePreviews();
+      options.setRecoveryText?.(null);
       options.setLastAudioQualityDiagnostic(null);
+    } else if (phase === "succeeded") {
+      options.setRecoveryText?.(null);
+    } else if (typeof state.recovery_text === "string" && state.recovery_text.trim()) {
+      options.setRecoveryText?.(state.recovery_text);
+    } else {
+      options.setRecoveryText?.(null);
     }
     if (!state.recording) options.setAudioLevel(0);
     if (state.phase === "failed" && state.error_code) {
@@ -75,7 +84,7 @@ export function createSessionController(options: SessionControllerOptions) {
       }
       return;
     }
-    if (options.isConfigError(state.message)) {
+    if (options.isConfigError(state.message, state.error_code)) {
       options.setStatusMessage(options.userErrorMessage(state.error_code, state.message));
       options.scrollToSettingsPanel(options.settingsPanelForError(state.message, state.error_code));
       return;
@@ -90,7 +99,14 @@ export function createSessionController(options: SessionControllerOptions) {
 
   function applyAsrFinalText(payload: AsrFinalText) {
     if (payload.error) {
+      options.setRecording(false);
+      options.setPhase("failed");
       options.setErrorCode(payload.error_code);
+      if (typeof payload.recovery_text === "string" && payload.recovery_text.trim()) {
+        options.setRecoveryText?.(payload.recovery_text);
+      } else {
+        options.setRecoveryText?.(null);
+      }
       const message = options.userErrorMessage(payload.error_code, payload.error);
       options.setStatusMessage(message);
       options.notify(message, "error");
@@ -99,6 +115,7 @@ export function createSessionController(options: SessionControllerOptions) {
       }
       return;
     }
+    options.setRecoveryText?.(null);
     let visibleWarning = null;
     if (payload.warning && !isQuietAsrWarningCode(payload.warning_code)) {
       visibleWarning = payload.warning_code === "LLM_POLISH_TRUNCATED"

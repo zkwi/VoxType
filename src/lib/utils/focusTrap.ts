@@ -1,6 +1,7 @@
 type FocusTrapOptions = {
   initialFocus?: string;
   onEscape?: () => void;
+  focusKey?: string | number;
 };
 
 const focusableSelector = [
@@ -18,6 +19,7 @@ export function wrappedFocusIndex(current: number, direction: -1 | 1, count: num
 
 export function focusTrap(node: HTMLElement, options: FocusTrapOptions = {}) {
   const returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let currentOptions = options;
 
   function focusableElements() {
     return Array.from(node.querySelectorAll<HTMLElement>(focusableSelector)).filter(
@@ -26,19 +28,20 @@ export function focusTrap(node: HTMLElement, options: FocusTrapOptions = {}) {
   }
 
   function focusInitial() {
-    const preferred = options.initialFocus
-      ? node.querySelector<HTMLElement>(options.initialFocus)
+    const preferred = currentOptions.initialFocus
+      ? node.querySelector<HTMLElement>(currentOptions.initialFocus)
       : null;
     (preferred ?? focusableElements()[0] ?? node).focus();
   }
 
+  function handleWindowEscape(event: KeyboardEvent) {
+    if (event.key !== "Escape" || event.defaultPrevented || !currentOptions.onEscape) return;
+    event.preventDefault();
+    event.stopPropagation();
+    currentOptions.onEscape();
+  }
+
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && options.onEscape) {
-      event.preventDefault();
-      event.stopPropagation();
-      options.onEscape();
-      return;
-    }
     if (event.key !== "Tab") return;
     const elements = focusableElements();
     if (elements.length === 0) {
@@ -58,11 +61,21 @@ export function focusTrap(node: HTMLElement, options: FocusTrapOptions = {}) {
     elements[nextIndex].focus();
   }
 
+  window.addEventListener("keydown", handleWindowEscape, true);
   node.addEventListener("keydown", handleKeydown);
   window.requestAnimationFrame(focusInitial);
 
   return {
+    update(nextOptions: FocusTrapOptions = {}) {
+      const focusChanged =
+        nextOptions.focusKey !== undefined
+          ? nextOptions.focusKey !== currentOptions.focusKey
+          : nextOptions.initialFocus !== currentOptions.initialFocus;
+      currentOptions = nextOptions;
+      if (focusChanged) window.requestAnimationFrame(focusInitial);
+    },
     destroy() {
+      window.removeEventListener("keydown", handleWindowEscape, true);
       node.removeEventListener("keydown", handleKeydown);
       if (returnFocus?.isConnected) window.requestAnimationFrame(() => returnFocus.focus());
     },

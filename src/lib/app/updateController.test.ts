@@ -101,4 +101,49 @@ describe("update controller", () => {
 
     expect(showActionNotice).toHaveBeenCalledWith("updateInstallStarted", "success");
   });
+
+  it("does not overwrite concurrent statusMessage when a quiet startup check finishes up-to-date or fails", async () => {
+    let statusMessage = "Ready";
+    const setStatusMessage = vi.fn((message: string) => {
+      statusMessage = message;
+    });
+    let resolveCheck!: (value: unknown) => void;
+
+    const updates = createUpdateController({
+      t: (key) => key,
+      safeInvoke: async <T>() =>
+        new Promise<T | null>((resolve) => {
+          resolveCheck = resolve as (value: unknown) => void;
+        }),
+      canAutoCheck: () => true,
+      currentVersion: () => "0.22.0",
+      getStatusMessage: () => statusMessage,
+      setStatusMessage,
+      showActionNotice: vi.fn(),
+    });
+
+    // Quiet check starts while statusMessage is "Ready"; user starts recording mid-flight.
+    const upToDatePromise = updates.check(false);
+    statusMessage = "Recording...";
+    resolveCheck({
+      current_version: "0.22.0",
+      latest_version: "0.22.0",
+      update_available: false,
+      asset_name: null,
+      asset_size: null,
+    });
+    await upToDatePromise;
+
+    expect(statusMessage).toBe("Recording...");
+    expect(setStatusMessage).not.toHaveBeenCalled();
+
+    // Quiet check fails (returns null) while user encounters an error mid-flight.
+    const failedPromise = updates.check(false);
+    statusMessage = "Microphone error";
+    resolveCheck(null);
+    await failedPromise;
+
+    expect(statusMessage).toBe("Microphone error");
+    expect(setStatusMessage).not.toHaveBeenCalled();
+  });
 });

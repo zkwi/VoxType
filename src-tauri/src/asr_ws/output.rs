@@ -23,16 +23,36 @@ impl PostPasteSideEffectsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AsrFinalText {
     pub generation: u64,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_text: Option<String>,
     pub error: Option<String>,
     pub error_code: Option<String>,
     pub warning: Option<String>,
     pub warning_code: Option<String>,
+}
+
+impl std::fmt::Debug for AsrFinalText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsrFinalText")
+            .field("generation", &self.generation)
+            .field("text_chars", &self.text.chars().count())
+            .field("raw_text", &self.raw_text.as_ref().map(|_| "<redacted>"))
+            .field(
+                "recovery_text",
+                &self.recovery_text.as_ref().map(|_| "<redacted>"),
+            )
+            .field("error", &self.error)
+            .field("error_code", &self.error_code)
+            .field("warning", &self.warning)
+            .field("warning_code", &self.warning_code)
+            .finish()
+    }
 }
 
 fn run_optional_transcript_hooks(
@@ -153,6 +173,7 @@ pub(super) fn handle_empty_transcript(
             generation,
             text: String::new(),
             raw_text: None,
+            recovery_text: None,
             error: Some(overlay::EMPTY_TRANSCRIPT_TEXT.to_string()),
             error_code: Some("EMPTY_TRANSCRIPT".to_string()),
             warning: None,
@@ -179,6 +200,17 @@ pub(super) fn emit_error(
     error_code: &str,
     error: String,
 ) {
+    emit_error_with_recovery(app, session, generation, error_code, error, None);
+}
+
+pub(super) fn emit_error_with_recovery(
+    app: &AppHandle,
+    session: &SessionController,
+    generation: u64,
+    error_code: &str,
+    error: String,
+    recovery_text: Option<String>,
+) {
     app_log::warn(&error);
     let (status_code, message) = overlay_error_payload(error_code, &error);
     if session.is_current_generation(generation) {
@@ -194,6 +226,7 @@ pub(super) fn emit_error(
             generation,
             text: String::new(),
             raw_text: None,
+            recovery_text: recovery_text.filter(|text| !text.trim().is_empty()),
             error: Some(error),
             error_code: Some(error_code.to_string()),
             warning: None,
@@ -302,5 +335,37 @@ mod tests {
         let (code, fallback) = overlay_error_payload("  ", "未知错误");
         assert_eq!(code, "");
         assert_eq!(fallback, "识别失败: 未知错误");
+    }
+
+    #[test]
+    fn asr_final_text_skips_absent_recovery_text_and_redacts_debug() {
+        let without_recovery = super::AsrFinalText {
+            generation: 1,
+            text: "完成文本".to_string(),
+            raw_text: None,
+            recovery_text: None,
+            error: None,
+            error_code: None,
+            warning: None,
+            warning_code: None,
+        };
+        let json_without = serde_json::to_value(&without_recovery).unwrap();
+        assert!(json_without.get("recovery_text").is_none());
+
+        let with_recovery = super::AsrFinalText {
+            generation: 2,
+            text: String::new(),
+            raw_text: None,
+            recovery_text: Some("剪贴板失败时的待恢复文本".to_string()),
+            error: Some("打开剪贴板失败".to_string()),
+            error_code: Some("CLIPBOARD_WRITE_FAILED".to_string()),
+            warning: None,
+            warning_code: None,
+        };
+        let json_with = serde_json::to_value(&with_recovery).unwrap();
+        assert_eq!(json_with["recovery_text"], "剪贴板失败时的待恢复文本");
+        let debug_text = format!("{with_recovery:?}");
+        assert!(!debug_text.contains("剪贴板失败时的待恢复文本"));
+        assert!(debug_text.contains("<redacted>"));
     }
 }

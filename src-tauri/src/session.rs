@@ -22,16 +22,43 @@ use crate::tray;
 // 尾字偶发截断时优先收更完整的真实尾音，不用中间 ASR 文本或尾部静音兜底。
 // 维护依据见 docs/asr-quality-latency-guardrails.md。
 const STOP_TAIL_MIN_CAPTURE_MS: u64 = 250;
+// 停录刚进入收尾阶段（Stopping / WaitingFinalResult）的前 700ms 防误触保护窗口，
+// 避免误双击或以为未停录补按快捷键直接销毁刚录完的语音。
+const STOP_FINALIZING_GUARD_WINDOW: Duration = Duration::from_millis(700);
 // 最长录音时长看门狗检查会话是否已结束的间隔；只决定线程多快退出，不影响时长上限本身。
 const MAX_DURATION_WATCHDOG_POLL: Duration = Duration::from_millis(500);
 const AUDIO_ERROR_OVERLAY_DURATION: Duration = Duration::from_millis(1_800);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SessionState {
     pub recording: bool,
     pub phase: SessionPhase,
     pub message: String,
     pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_text: Option<String>,
+}
+
+impl std::fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionState")
+            .field("recording", &self.recording)
+            .field("phase", &self.phase)
+            .field("message", &self.message)
+            .field("error_code", &self.error_code)
+            .field(
+                "recovery_text",
+                &self.recovery_text.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartingOverlayAction {
+    Skip,
+    ShowStarting,
+    ShowPreserveCurrentPayload,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -69,6 +96,20 @@ fn toggle_action_for_phase(phase: SessionPhase) -> ToggleAction {
     }
 }
 
+fn is_within_stop_finalizing_guard(started_at: Option<Instant>, now: Instant) -> bool {
+    started_at.is_some_and(|at| now.saturating_duration_since(at) < STOP_FINALIZING_GUARD_WINDOW)
+}
+
+fn release_recording_resources(
+    audio_capture: Option<AudioCapture>,
+    volume_state: Option<VolumeState>,
+) {
+    // 必须在释放 SessionController.inner 锁之后再停流/join WASAPI 线程和调用 COM 恢复音量，
+    // 避免麦克风断连或音频驱动卡顿时连带阻塞状态机与主线程。
+    drop(audio_capture);
+    system_audio::safe_restore(volume_state);
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioLevel {
     pub level: f32,
@@ -80,8 +121,11 @@ struct InnerSession {
     phase: SessionPhase,
     message: String,
     error_code: Option<String>,
+    /// 仅在进程内存中保留剪贴板/粘贴失败后的待恢复文本；绝不写入日志、统计、诊断或磁盘。
+    recovery_text: Option<String>,
     generation: u64,
     stop_grace_ms: u64,
+    stop_finalizing_started_at: Option<Instant>,
     skip_post_editing: Option<watch::Sender<bool>>,
     audio_capture: Option<AudioCapture>,
     volume_state: Option<VolumeState>,
@@ -101,9 +145,53 @@ impl SessionController {
                 phase: SessionPhase::Failed,
                 message: "Session state is unavailable.".to_string(),
                 error_code: Some("SESSION_STATE_UNAVAILABLE".to_string()),
+                recovery_text: None,
             };
         };
         state_from_inner(&inner)
+    }
+
+    pub fn recovery_text(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.recovery_text.clone())
+    }
+
+    pub fn clear_recovery_text(&self, app: Option<&AppHandle>) -> bool {
+        let (cleared, state) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                app_log::warn("清空临时恢复文本失败：session mutex poisoned");
+                return false;
+            };
+            let cleared = inner.recovery_text.take().is_some();
+            let state = cleared.then(|| state_from_inner(&inner));
+            (cleared, state)
+        };
+        if let Some(state) = state.as_ref() {
+            emit_state(app, state);
+        }
+        cleared
+    }
+
+    pub(crate) fn starting_overlay_action(&self, generation: u64) -> StartingOverlayAction {
+        let Ok(inner) = self.inner.lock() else {
+            return StartingOverlayAction::Skip;
+        };
+        if inner.generation != generation {
+            return StartingOverlayAction::Skip;
+        }
+        match inner.phase {
+            SessionPhase::Starting => StartingOverlayAction::ShowStarting,
+            SessionPhase::Recording
+            | SessionPhase::Stopping
+            | SessionPhase::WaitingFinalResult
+            | SessionPhase::PostEditing
+            | SessionPhase::Pasting => StartingOverlayAction::ShowPreserveCurrentPayload,
+            SessionPhase::Idle | SessionPhase::Succeeded | SessionPhase::Failed => {
+                StartingOverlayAction::Skip
+            }
+        }
     }
 
     /// 启动一轮录音会话，并把后续 ASR worker 绑定到当前 generation。
@@ -132,6 +220,7 @@ impl SessionController {
                 phase: SessionPhase::Failed,
                 message: message.clone(),
                 error_code: Some(error_code.to_string()),
+                recovery_text: None,
             };
             self.set_state_values(false, SessionPhase::Failed, &message, Some(error_code));
             if let Some(app) = app.as_ref() {
@@ -144,7 +233,7 @@ impl SessionController {
             }
             return Err(message);
         }
-        let generation = {
+        let (generation, prev_audio, prev_volume) = {
             let mut inner = self
                 .inner
                 .lock()
@@ -159,13 +248,16 @@ impl SessionController {
             inner.phase = SessionPhase::Starting;
             inner.message = "Recording is starting.".to_string();
             inner.error_code = None;
+            inner.recovery_text = None;
             inner.generation = inner.generation.wrapping_add(1);
             inner.stop_grace_ms = loaded.data.audio.stop_grace_ms;
+            inner.stop_finalizing_started_at = None;
             inner.skip_post_editing = None;
-            inner.audio_capture = None;
-            inner.volume_state = None;
-            inner.generation
+            let prev_audio = inner.audio_capture.take();
+            let prev_volume = inner.volume_state.take();
+            (inner.generation, prev_audio, prev_volume)
         };
+        release_recording_resources(prev_audio, prev_volume);
 
         let (audio_tx, audio_rx) = std::sync::mpsc::channel();
         let (level_tx, level_rx) = if app.is_some() {
@@ -195,12 +287,15 @@ impl SessionController {
         let screen_context_rx =
             screen_context::spawn_capture(&loaded.data.screen_context, capture_image_for_llm);
         if let Some(app) = app.as_ref() {
-            overlay::show_status(app, &loaded.data.ui, "starting", overlay::STARTING_TEXT);
+            // 合并悬浮窗显示为单次主线程异步派发，避免在开麦前同步阻塞多次 Win32 跨线程往返；
+            // 阶段守卫保证若开麦先完成不会把 `recording` 状态回退覆盖为 `starting`。
+            overlay::show_starting_for_generation(app, self, generation, &loaded.data.ui);
             let starting = SessionState {
                 recording: true,
                 phase: SessionPhase::Starting,
                 message: "Recording is starting.".to_string(),
                 error_code: None,
+                recovery_text: None,
             };
             emit_state(Some(app), &starting);
         }
@@ -226,11 +321,15 @@ impl SessionController {
                     Some(error_code),
                 );
                 if let (Some(app), Some(state)) = (app, state) {
-                    overlay::update_status(
-                        &app,
-                        error_code,
-                        "无法启动麦克风，请检查输入设备和麦克风权限。",
-                    );
+                    let ui = loaded.data.ui.clone();
+                    overlay::run_for_generation(&app, self, generation, move |app| {
+                        overlay::show_status(
+                            app,
+                            &ui,
+                            error_code,
+                            "无法启动麦克风，请检查输入设备和麦克风权限。",
+                        );
+                    });
                     emit_state(Some(&app), &state);
                     let controller = self.clone();
                     thread::spawn(move || {
@@ -300,6 +399,7 @@ impl SessionController {
                 phase: SessionPhase::Idle,
                 message: "Recording is already idle.".to_string(),
                 error_code: None,
+                recovery_text: None,
             });
         }
 
@@ -308,6 +408,7 @@ impl SessionController {
             phase: SessionPhase::Recording,
             message: "Recording started.".to_string(),
             error_code: None,
+            recovery_text: None,
         };
         app_log::info("录音会话已开始");
         if let Some(app) = app.as_ref() {
@@ -367,6 +468,7 @@ impl SessionController {
                     phase: inner.phase,
                     message: "Recording is already idle.".to_string(),
                     error_code: inner.error_code.clone(),
+                    recovery_text: inner.recovery_text.clone(),
                 });
             }
             if inner.phase != SessionPhase::Recording {
@@ -389,10 +491,19 @@ impl SessionController {
     }
 
     pub fn toggle(&self, app: Option<AppHandle>) -> Result<SessionState, String> {
-        let (current, generation) = self
+        let (current, generation, within_stop_guard) = self
             .inner
             .lock()
-            .map(|inner| (state_from_inner(&inner), inner.generation))
+            .map(|inner| {
+                (
+                    state_from_inner(&inner),
+                    inner.generation,
+                    is_within_stop_finalizing_guard(
+                        inner.stop_finalizing_started_at,
+                        Instant::now(),
+                    ),
+                )
+            })
             .map_err(|_| "session mutex poisoned".to_string())?;
         match toggle_action_for_phase(current.phase) {
             ToggleAction::Ignore => {
@@ -407,6 +518,11 @@ impl SessionController {
                 Ok(self.current_state())
             }
             ToggleAction::InterruptAndStart => {
+                if within_stop_guard {
+                    app_log::info("停录收尾防误触窗口内忽略快捷键，继续等待最终识别结果");
+                    emit_state(app.as_ref(), &current);
+                    return Ok(current);
+                }
                 if !self.prepare_waiting_final_restart() {
                     let current = self.current_state();
                     emit_state(app.as_ref(), &current);
@@ -442,6 +558,7 @@ impl SessionController {
         }
         let (sender, receiver) = watch::channel(false);
         inner.skip_post_editing = Some(sender);
+        inner.stop_finalizing_started_at = None;
         inner.recording = false;
         inner.phase = SessionPhase::PostEditing;
         inner.message = "Post-editing transcript.".to_string();
@@ -462,6 +579,7 @@ impl SessionController {
             .skip_post_editing
             .take()
             .is_some_and(|skip| *skip.borrow());
+        inner.stop_finalizing_started_at = None;
         inner.recording = false;
         inner.phase = SessionPhase::Pasting;
         inner.message = "Pasting transcript.".to_string();
@@ -488,11 +606,16 @@ impl SessionController {
         if inner.phase != SessionPhase::WaitingFinalResult {
             return false;
         }
+        if is_within_stop_finalizing_guard(inner.stop_finalizing_started_at, Instant::now()) {
+            return false;
+        }
         inner.recording = false;
         inner.phase = SessionPhase::Idle;
         inner.message = "Recognition interrupted by a new recording request.".to_string();
         inner.error_code = None;
+        inner.recovery_text = None;
         inner.generation = inner.generation.wrapping_add(1);
+        inner.stop_finalizing_started_at = None;
         inner.skip_post_editing = None;
         true
     }
@@ -503,28 +626,38 @@ impl SessionController {
         message: &str,
         error_code: Option<&str>,
     ) -> SessionState {
-        let Ok(mut inner) = self.inner.lock() else {
-            app_log::warn("停止会话失败：session mutex poisoned");
-            return SessionState {
-                recording: false,
-                phase: SessionPhase::Failed,
-                message: message.to_string(),
-                error_code: Some("SESSION_STOP_FAILED".to_string()),
+        let (state, audio_capture, volume_state) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                app_log::warn("停止会话失败：session mutex poisoned");
+                return SessionState {
+                    recording: false,
+                    phase: SessionPhase::Failed,
+                    message: message.to_string(),
+                    error_code: Some("SESSION_STOP_FAILED".to_string()),
+                    recovery_text: None,
+                };
             };
+            inner.recording = false;
+            inner.phase = phase;
+            inner.message = message.to_string();
+            inner.error_code = error_code.map(str::to_string);
+            inner.recovery_text = None;
+            inner.stop_finalizing_started_at = None;
+            inner.skip_post_editing = None;
+            let volume_state = inner.volume_state.take();
+            let audio_capture = inner.audio_capture.take();
+            let state = SessionState {
+                recording: false,
+                phase,
+                message: message.to_string(),
+                error_code: error_code.map(str::to_string),
+                recovery_text: None,
+            };
+            (state, audio_capture, volume_state)
         };
-        inner.recording = false;
-        inner.phase = phase;
-        inner.message = message.to_string();
-        inner.error_code = error_code.map(str::to_string);
-        system_audio::safe_restore(inner.volume_state.take());
-        inner.audio_capture = None;
+        release_recording_resources(audio_capture, volume_state);
         app_log::info(message);
-        SessionState {
-            recording: false,
-            phase,
-            message: message.to_string(),
-            error_code: error_code.map(str::to_string),
-        }
+        state
     }
 
     fn force_stop_generation(
@@ -534,26 +667,39 @@ impl SessionController {
         message: &str,
         error_code: Option<&str>,
     ) -> Option<SessionState> {
-        let Ok(mut inner) = self.inner.lock() else {
-            app_log::warn("停止指定会话失败：session mutex poisoned");
-            return None;
+        let (state, audio_capture, volume_state) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                app_log::warn("停止指定会话失败：session mutex poisoned");
+                return None;
+            };
+            if !inner.recording || inner.generation != generation {
+                return None;
+            }
+            inner.recording = false;
+            inner.phase = phase;
+            inner.message = message.to_string();
+            inner.error_code = error_code.map(str::to_string);
+            if phase == SessionPhase::WaitingFinalResult {
+                inner
+                    .stop_finalizing_started_at
+                    .get_or_insert_with(Instant::now);
+            } else {
+                inner.stop_finalizing_started_at = None;
+            }
+            let volume_state = inner.volume_state.take();
+            let audio_capture = inner.audio_capture.take();
+            let state = SessionState {
+                recording: false,
+                phase,
+                message: message.to_string(),
+                error_code: error_code.map(str::to_string),
+                recovery_text: inner.recovery_text.clone(),
+            };
+            (state, audio_capture, volume_state)
         };
-        if !inner.recording || inner.generation != generation {
-            return None;
-        }
-        inner.recording = false;
-        inner.phase = phase;
-        inner.message = message.to_string();
-        inner.error_code = error_code.map(str::to_string);
-        system_audio::safe_restore(inner.volume_state.take());
-        inner.audio_capture = None;
+        release_recording_resources(audio_capture, volume_state);
         app_log::info(message);
-        Some(SessionState {
-            recording: false,
-            phase,
-            message: message.to_string(),
-            error_code: error_code.map(str::to_string),
-        })
+        Some(state)
     }
 
     fn fail_recording_generation_and_invalidate(
@@ -579,26 +725,48 @@ impl SessionController {
         message: &str,
         error_code: &str,
     ) -> Option<(SessionState, u64)> {
-        let Ok(mut inner) = self.inner.lock() else {
-            app_log::warn("重置异常识别失败：session mutex poisoned");
-            return None;
+        self.reset_generation_to_failed_with_recovery(generation, message, error_code, None)
+    }
+
+    fn reset_generation_to_failed_with_recovery(
+        &self,
+        generation: u64,
+        message: &str,
+        error_code: &str,
+        recovery_text: Option<String>,
+    ) -> Option<(SessionState, u64)> {
+        let eligible_recovery = if is_recovery_eligible_error_code(error_code) {
+            recovery_text.filter(|text| !text.trim().is_empty())
+        } else {
+            None
         };
-        if inner.generation != generation
-            || matches!(inner.phase, SessionPhase::Idle | SessionPhase::Succeeded)
-        {
-            return None;
-        }
-        inner.recording = false;
-        inner.phase = SessionPhase::Failed;
-        inner.message = message.to_string();
-        inner.error_code = Some(error_code.to_string());
-        system_audio::safe_restore(inner.volume_state.take());
-        inner.audio_capture = None;
-        inner.generation = inner.generation.wrapping_add(1);
+        let (state, guard_generation, audio_capture, volume_state) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                app_log::warn("重置异常识别失败：session mutex poisoned");
+                return None;
+            };
+            if inner.generation != generation
+                || matches!(inner.phase, SessionPhase::Idle | SessionPhase::Succeeded)
+            {
+                return None;
+            }
+            inner.recording = false;
+            inner.phase = SessionPhase::Failed;
+            inner.message = message.to_string();
+            inner.error_code = Some(error_code.to_string());
+            inner.recovery_text = eligible_recovery;
+            inner.stop_finalizing_started_at = None;
+            let volume_state = inner.volume_state.take();
+            let audio_capture = inner.audio_capture.take();
+            inner.generation = inner.generation.wrapping_add(1);
+            let guard_generation = inner.generation;
+            inner.skip_post_editing = None;
+            let state = state_from_inner(&inner);
+            (state, guard_generation, audio_capture, volume_state)
+        };
+        release_recording_resources(audio_capture, volume_state);
         app_log::warn(message);
-        let guard_generation = inner.generation;
-        inner.skip_post_editing = None;
-        Some((state_from_inner(&inner), guard_generation))
+        Some((state, guard_generation))
     }
 
     fn force_stop_recording_generation(
@@ -608,29 +776,42 @@ impl SessionController {
         message: &str,
         error_code: Option<&str>,
     ) -> Option<SessionState> {
-        let Ok(mut inner) = self.inner.lock() else {
-            app_log::warn("停止指定会话失败：session mutex poisoned");
-            return None;
+        let (state, audio_capture, volume_state) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                app_log::warn("停止指定会话失败：session mutex poisoned");
+                return None;
+            };
+            if !inner.recording
+                || inner.generation != generation
+                || inner.phase != SessionPhase::Recording
+            {
+                return None;
+            }
+            inner.recording = false;
+            inner.phase = phase;
+            inner.message = message.to_string();
+            inner.error_code = error_code.map(str::to_string);
+            if phase == SessionPhase::WaitingFinalResult {
+                inner
+                    .stop_finalizing_started_at
+                    .get_or_insert_with(Instant::now);
+            } else {
+                inner.stop_finalizing_started_at = None;
+            }
+            let volume_state = inner.volume_state.take();
+            let audio_capture = inner.audio_capture.take();
+            let state = SessionState {
+                recording: false,
+                phase,
+                message: message.to_string(),
+                error_code: error_code.map(str::to_string),
+                recovery_text: inner.recovery_text.clone(),
+            };
+            (state, audio_capture, volume_state)
         };
-        if !inner.recording
-            || inner.generation != generation
-            || inner.phase != SessionPhase::Recording
-        {
-            return None;
-        }
-        inner.recording = false;
-        inner.phase = phase;
-        inner.message = message.to_string();
-        inner.error_code = error_code.map(str::to_string);
-        system_audio::safe_restore(inner.volume_state.take());
-        inner.audio_capture = None;
+        release_recording_resources(audio_capture, volume_state);
         app_log::info(message);
-        Some(SessionState {
-            recording: false,
-            phase,
-            message: message.to_string(),
-            error_code: error_code.map(str::to_string),
-        })
+        Some(state)
     }
 
     fn begin_stopping_generation(&self, generation: u64, message: &str) -> Option<SessionState> {
@@ -647,6 +828,7 @@ impl SessionController {
         inner.phase = SessionPhase::Stopping;
         inner.message = message.to_string();
         inner.error_code = None;
+        inner.stop_finalizing_started_at = Some(Instant::now());
         Some(state_from_inner(&inner))
     }
 
@@ -672,9 +854,20 @@ impl SessionController {
             return state;
         }
 
+        let effective_grace_ms = effective_stop_tail_min_wait(grace_ms).as_millis();
         let state = self.begin_stopping_generation(generation, "Recording is stopping.")?;
         emit_state(app.as_ref(), &state);
-        app_log::info(format!("{}，等待 {} ms 收尾", log_source, grace_ms));
+        if effective_grace_ms != u128::from(grace_ms) {
+            app_log::info(format!(
+                "{}，等待 {} ms 收尾（配置 {} ms，已按最小尾音窗口生效）",
+                log_source, effective_grace_ms, grace_ms
+            ));
+        } else {
+            app_log::info(format!(
+                "{}，等待 {} ms 收尾",
+                log_source, effective_grace_ms
+            ));
+        }
 
         let controller = self.clone();
         thread::spawn(move || {
@@ -734,7 +927,23 @@ impl SessionController {
         message: &str,
         error_code: &str,
     ) -> Option<u64> {
-        match self.reset_generation_to_failed_and_invalidate(generation, message, error_code) {
+        self.reset_generation_from_worker_with_recovery(app, generation, message, error_code, None)
+    }
+
+    pub fn reset_generation_from_worker_with_recovery(
+        &self,
+        app: &AppHandle,
+        generation: u64,
+        message: &str,
+        error_code: &str,
+        recovery_text: Option<String>,
+    ) -> Option<u64> {
+        match self.reset_generation_to_failed_with_recovery(
+            generation,
+            message,
+            error_code,
+            recovery_text,
+        ) {
             Some((state, guard_generation)) => {
                 emit_state(Some(app), &state);
                 Some(guard_generation)
@@ -792,22 +1001,30 @@ impl SessionController {
         message: &str,
         error_code: Option<&str>,
     ) -> Option<SessionState> {
-        let Ok(mut inner) = self.inner.lock() else {
-            app_log::warn("结束指定会话失败：session mutex poisoned");
-            return None;
+        let (state, audio_capture, volume_state) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                app_log::warn("结束指定会话失败：session mutex poisoned");
+                return None;
+            };
+            if inner.generation != generation {
+                return None;
+            }
+            inner.recording = false;
+            inner.phase = phase;
+            inner.message = message.to_string();
+            inner.error_code = error_code.map(str::to_string);
+            // 输出失败保留恢复文本仅走 reset_generation_to_failed_with_recovery，
+            // finish_generation（含空识别、成功输出、运行时初始化失败）一律清空旧内存正文。
+            inner.recovery_text = None;
+            inner.stop_finalizing_started_at = None;
+            inner.skip_post_editing = None;
+            let volume_state = inner.volume_state.take();
+            let audio_capture = inner.audio_capture.take();
+            let state = state_from_inner(&inner);
+            (state, audio_capture, volume_state)
         };
-        if inner.generation != generation {
-            return None;
-        }
-        inner.recording = false;
-        inner.phase = phase;
-        inner.message = message.to_string();
-        inner.error_code = error_code.map(str::to_string);
-        system_audio::safe_restore(inner.volume_state.take());
-        inner.audio_capture = None;
+        release_recording_resources(audio_capture, volume_state);
         app_log::info(message);
-        let state = state_from_inner(&inner);
-        drop(inner);
         emit_state(app, &state);
         Some(state)
     }
@@ -827,6 +1044,7 @@ impl SessionController {
         inner.phase = phase;
         inner.message = message.to_string();
         inner.error_code = error_code.map(str::to_string);
+        inner.recovery_text = None;
     }
 
     fn set_state_values_for_generation(
@@ -850,6 +1068,13 @@ impl SessionController {
         inner.phase = phase;
         inner.message = message.to_string();
         inner.error_code = error_code.map(str::to_string);
+        if phase == SessionPhase::WaitingFinalResult {
+            inner
+                .stop_finalizing_started_at
+                .get_or_insert_with(Instant::now);
+        } else if phase != SessionPhase::Stopping {
+            inner.stop_finalizing_started_at = None;
+        }
         Some(state_from_inner(&inner))
     }
 }
@@ -970,6 +1195,7 @@ fn spawn_audio_error_listener(
                 asr_ws::AsrFinalText {
                     generation: guard_generation,
                     raw_text: None,
+                    recovery_text: None,
                     text: String::new(),
                     error: Some(message),
                     error_code: Some("MIC_STREAM_FAILED".to_string()),
@@ -1059,6 +1285,10 @@ fn is_tray_input_active_phase(phase: SessionPhase) -> bool {
     )
 }
 
+fn is_recovery_eligible_error_code(error_code: &str) -> bool {
+    matches!(error_code, "CLIPBOARD_WRITE_FAILED" | "PASTE_FAILED")
+}
+
 fn state_from_inner(inner: &InnerSession) -> SessionState {
     SessionState {
         recording: inner.recording,
@@ -1077,15 +1307,18 @@ fn state_from_inner(inner: &InnerSession) -> SessionState {
             inner.message.clone()
         },
         error_code: inner.error_code.clone(),
+        recovery_text: inner.recovery_text.clone(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_stop_tail_min_wait, should_finish_stop_tail_wait, SessionController, SessionPhase,
+        effective_stop_tail_min_wait, is_within_stop_finalizing_guard,
+        should_finish_stop_tail_wait, SessionController, SessionPhase,
+        STOP_FINALIZING_GUARD_WINDOW,
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn stop_keeps_generation_valid_for_post_processing() {
@@ -1675,5 +1908,217 @@ mod tests {
             false,
         );
         assert!(!super::should_capture_screen_image_for_llm(&text_only));
+    }
+
+    #[test]
+    fn stop_guard_window_blocks_only_within_700ms_after_stop() {
+        let now = Instant::now();
+        assert!(!is_within_stop_finalizing_guard(None, now));
+        assert!(is_within_stop_finalizing_guard(Some(now), now));
+        assert!(is_within_stop_finalizing_guard(
+            Some(now),
+            now + Duration::from_millis(699)
+        ));
+        assert!(!is_within_stop_finalizing_guard(
+            Some(now),
+            now + STOP_FINALIZING_GUARD_WINDOW
+        ));
+        assert!(!is_within_stop_finalizing_guard(
+            Some(now),
+            now + Duration::from_millis(800)
+        ));
+    }
+
+    #[test]
+    fn toggle_ignores_waiting_final_within_stop_guard_window_and_allows_after() {
+        let controller = SessionController::default();
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.recording = true;
+            inner.phase = SessionPhase::Recording;
+            inner.message = "Recording started.".to_string();
+            inner.generation = 70;
+            inner.stop_grace_ms = 0;
+        }
+
+        // 停录立即进入 WaitingFinalResult 并记录 stop_finalizing_started_at。
+        let stopped = controller.stop(None).unwrap();
+        assert_eq!(stopped.phase, SessionPhase::WaitingFinalResult);
+
+        // 700ms 保护窗口内误连按热键应被忽略，不中断当前 generation。
+        let ignored = controller.toggle(None).unwrap();
+        assert_eq!(ignored.phase, SessionPhase::WaitingFinalResult);
+        assert!(controller.is_current_generation(70));
+        assert!(!controller.prepare_waiting_final_restart());
+        assert!(controller.is_current_generation(70));
+
+        // 超过 700ms 后应恢复正常响应，允许中断等待最终结果。
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.stop_finalizing_started_at =
+                Instant::now().checked_sub(Duration::from_millis(750));
+        }
+        assert!(controller.prepare_waiting_final_restart());
+        assert_eq!(controller.current_state().phase, SessionPhase::Idle);
+        assert!(!controller.is_current_generation(70));
+    }
+
+    #[test]
+    fn starting_overlay_action_guards_phase_and_generation_transitions() {
+        let controller = SessionController::default();
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.generation = 80;
+            inner.phase = SessionPhase::Starting;
+        }
+        assert_eq!(
+            controller.starting_overlay_action(80),
+            super::StartingOverlayAction::ShowStarting
+        );
+        assert_eq!(
+            controller.starting_overlay_action(79),
+            super::StartingOverlayAction::Skip
+        );
+
+        // 开麦先于主线程显示完成进入 Recording 时，仍应显示悬浮窗但不回退覆盖为 starting。
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.phase = SessionPhase::Recording;
+        }
+        assert_eq!(
+            controller.starting_overlay_action(80),
+            super::StartingOverlayAction::ShowPreserveCurrentPayload
+        );
+
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.phase = SessionPhase::Failed;
+        }
+        assert_eq!(
+            controller.starting_overlay_action(80),
+            super::StartingOverlayAction::Skip
+        );
+    }
+
+    #[test]
+    fn recovery_text_is_kept_only_for_output_failures_and_redacted_in_debug() {
+        let controller = SessionController::default();
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.generation = 90;
+            inner.phase = SessionPhase::Pasting;
+        }
+
+        // 非输出错误不得写入 recovery_text。
+        let (asr_fail_state, next_gen) = controller
+            .reset_generation_to_failed_with_recovery(
+                90,
+                "ASR failed",
+                "ASR_NETWORK_FAILED",
+                Some("不该保存的正文".to_string()),
+            )
+            .unwrap();
+        assert_eq!(asr_fail_state.recovery_text, None);
+        assert_eq!(controller.recovery_text(), None);
+
+        // 剪贴板写入失败时，应在内存中保留待恢复文本，且 Debug 输出不泄露正文。
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.phase = SessionPhase::Pasting;
+        }
+        let (clip_fail_state, after_clip_gen) = controller
+            .reset_generation_to_failed_with_recovery(
+                next_gen,
+                "打开剪贴板失败",
+                "CLIPBOARD_WRITE_FAILED",
+                Some("珍贵的 60 秒口述正文".to_string()),
+            )
+            .unwrap();
+        assert_eq!(
+            clip_fail_state.recovery_text.as_deref(),
+            Some("珍贵的 60 秒口述正文")
+        );
+        assert_eq!(
+            controller.recovery_text().as_deref(),
+            Some("珍贵的 60 秒口述正文")
+        );
+        let debug_str = format!("{clip_fail_state:?}");
+        assert!(!debug_str.contains("珍贵的 60 秒口述正文"));
+        assert!(debug_str.contains("<redacted>"));
+
+        // 手动清除立即清空内存中的恢复文本。
+        assert!(controller.clear_recovery_text(None));
+        assert_eq!(controller.recovery_text(), None);
+        assert!(!controller.clear_recovery_text(None));
+
+        // 再次触发粘贴失败后，成功完成新输出也必须清空恢复文本。
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.phase = SessionPhase::Pasting;
+        }
+        let (_, after_paste_gen) = controller
+            .reset_generation_to_failed_with_recovery(
+                after_clip_gen,
+                "粘贴失败",
+                "PASTE_FAILED",
+                Some("待恢复文本".to_string()),
+            )
+            .unwrap();
+        assert_eq!(controller.recovery_text().as_deref(), Some("待恢复文本"));
+        controller
+            .finish_generation(after_paste_gen, None, SessionPhase::Succeeded, "Done", None)
+            .unwrap();
+        assert_eq!(controller.recovery_text(), None);
+        let serialized = serde_json::to_value(controller.current_state()).unwrap();
+        assert!(serialized.get("recovery_text").is_none());
+    }
+
+    #[test]
+    fn non_output_finish_and_set_state_values_clear_stale_recovery_text() {
+        let controller = SessionController::default();
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.generation = 95;
+            inner.phase = SessionPhase::Pasting;
+        }
+        let (_, next_gen) = controller
+            .reset_generation_to_failed_with_recovery(
+                95,
+                "打开剪贴板失败",
+                "CLIPBOARD_WRITE_FAILED",
+                Some("旧会话恢复正文".to_string()),
+            )
+            .unwrap();
+        assert_eq!(
+            controller.recovery_text().as_deref(),
+            Some("旧会话恢复正文")
+        );
+
+        // 空识别/运行时失败等通过 finish_generation 进入 Failed 时必须清空旧 recovery_text。
+        let failed_state = controller
+            .finish_generation(
+                next_gen,
+                None,
+                SessionPhase::Failed,
+                "没有识别到文字",
+                Some("EMPTY_TRANSCRIPT"),
+            )
+            .unwrap();
+        assert_eq!(failed_state.recovery_text, None);
+        assert_eq!(controller.recovery_text(), None);
+
+        // 配置缺失等通过 set_state_values 更新状态时也必须清空旧 recovery_text。
+        {
+            let mut inner = controller.inner.lock().unwrap();
+            inner.recovery_text = Some("另一段残留恢复正文".to_string());
+        }
+        controller.set_state_values(
+            false,
+            SessionPhase::Failed,
+            "缺少配置",
+            Some("CONFIG_MISSING"),
+        );
+        assert_eq!(controller.recovery_text(), None);
+        assert_eq!(controller.current_state().recovery_text, None);
     }
 }

@@ -502,10 +502,58 @@ fn apply_config_side_effects(app: AppHandle, loaded: &LoadedConfig, effects: Con
     }
 }
 
+#[derive(Default)]
+struct HotkeyRestartQueue {
+    running: bool,
+    pending: bool,
+}
+
+impl HotkeyRestartQueue {
+    fn schedule(&mut self) -> bool {
+        if self.running {
+            self.pending = true;
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+
+    fn finish_round(&mut self) -> bool {
+        if self.pending {
+            self.pending = false;
+            true
+        } else {
+            self.running = false;
+            false
+        }
+    }
+}
+
+static HOTKEY_RESTART_QUEUE: std::sync::Mutex<HotkeyRestartQueue> =
+    std::sync::Mutex::new(HotkeyRestartQueue {
+        running: false,
+        pending: false,
+    });
+
 fn restart_hotkey_in_background(app: AppHandle) {
-    std::thread::spawn(move || {
-        if let Err(err) = hotkey::restart_global_hotkey_thread(app) {
+    let should_spawn = HOTKEY_RESTART_QUEUE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .schedule();
+    if !should_spawn {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        if let Err(err) = hotkey::restart_global_hotkey_thread(app.clone()) {
             app_log::warn(format!("配置已保存，但快捷键重新注册未确认完成: {}", err));
+        }
+        let run_again = HOTKEY_RESTART_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish_round();
+        if !run_again {
+            break;
         }
     });
 }
@@ -523,7 +571,7 @@ mod tests {
     use super::{
         autostart_update_needed, blocking_validation_errors, build_setup_status, config_save_mode,
         config_side_effects, hotkey_registration_test_needed, hotkey_runtime_update_needed,
-        ConfigSaveMode, ConfigSideEffects,
+        ConfigSaveMode, ConfigSideEffects, HotkeyRestartQueue,
     };
     use crate::config::{AppConfig, ConfigValidationError, DOUBAO_AUTH_MODE_APP_ACCESS};
 
@@ -770,5 +818,19 @@ mod tests {
             field: field.to_string(),
             message: "invalid".to_string(),
         }
+    }
+
+    #[test]
+    fn hotkey_restart_queue_coalesces_burst_requests_into_serial_rounds() {
+        let mut queue = HotkeyRestartQueue::default();
+        assert!(queue.schedule());
+        // 运行期间多次快速改键应合并为一次待执行轮次，不并发起多个重启线程。
+        assert!(!queue.schedule());
+        assert!(!queue.schedule());
+        assert!(queue.finish_round());
+        assert!(!queue.finish_round());
+        // 空闲后下一次改键恢复正常触发。
+        assert!(queue.schedule());
+        assert!(!queue.finish_round());
     }
 }

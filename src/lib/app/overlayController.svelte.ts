@@ -14,7 +14,7 @@ import {
   resolveOverlayDisplayText,
 } from "$lib/utils/overlayLayout";
 import { createAdaptivePoller } from "$lib/utils/adaptivePoller";
-import { overlayStatusText } from "$lib/utils/statusCodes";
+import { isOverlayErrorStatusCode, overlayStatusText } from "$lib/utils/statusCodes";
 import type { CopyKey } from "$lib/i18n";
 
 type SafeInvoke = <T>(
@@ -136,8 +136,8 @@ export function createOverlayController(options: OverlayControllerOptions) {
       availableTextHeight(),
       textContentWidth(),
       measureText,
-      // 麦克风错误需要保留原因和操作提示，高 DPI 的较矮字幕窗也允许排两行。
-      currentPayload?.status_code?.startsWith("MIC_") ? 12 : undefined,
+      // 错误和兜底提示（如 PASTE_FAILED 的手动 Ctrl+V 引导）需要保留原因与操作指引，较矮字幕窗允许缩至 12px 排两行。
+      isOverlayErrorStatusCode(currentPayload?.status_code) ? 12 : undefined,
     );
     mode = layout.mode;
     fontSize = layout.fontSize;

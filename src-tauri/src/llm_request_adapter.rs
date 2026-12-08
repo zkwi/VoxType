@@ -29,7 +29,10 @@ pub struct ModelReasoningProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachedModelCapability {
     Known(ModelReasoningProfile),
-    Unknown { observed_reasoning_truncation: bool },
+    Unknown {
+        observed_reasoning_truncation: bool,
+        fallback_omit: bool,
+    },
 }
 
 pub fn is_valid_thinking_strategy(strategy: &str) -> bool {
@@ -65,10 +68,13 @@ pub fn effective_thinking_strategy(base_url: &str, model: &str, configured: &str
             return normalized;
         }
     }
-    if let Some(CachedModelCapability::Known(profile)) =
-        get_cached_model_capability(base_url, model)
-    {
-        return profile.preferred_strategy;
+    match get_cached_model_capability(base_url, model) {
+        Some(CachedModelCapability::Known(profile)) => return profile.preferred_strategy,
+        Some(CachedModelCapability::Unknown {
+            fallback_omit: true,
+            ..
+        }) => return STRATEGY_OMIT,
+        _ => {}
     }
     preferred_auto_strategy(base_url, model)
 }
@@ -458,13 +464,16 @@ pub fn store_cached_model_capability(
         let merged = match (guard.get(&key).copied(), capability) {
             (
                 Some(CachedModelCapability::Unknown {
-                    observed_reasoning_truncation: true,
+                    observed_reasoning_truncation: prev_trunc,
+                    fallback_omit: prev_omit,
                 }),
                 CachedModelCapability::Unknown {
-                    observed_reasoning_truncation: false,
+                    observed_reasoning_truncation: next_trunc,
+                    fallback_omit: next_omit,
                 },
             ) => CachedModelCapability::Unknown {
-                observed_reasoning_truncation: true,
+                observed_reasoning_truncation: prev_trunc || next_trunc,
+                fallback_omit: prev_omit || next_omit,
             },
             (_, next) => next,
         };
@@ -472,16 +481,62 @@ pub fn store_cached_model_capability(
     }
 }
 
+/// 当 `thinking_strategy == "auto"` 且通用网关拒绝思考控制参数、剥离后重试成功时，
+/// 将 `STRATEGY_OMIT` 写入进程内能力缓存（保留既有推理截断观察标记），避免后续每次请求重复吃 400 RTT。
+pub fn cache_thinking_fallback_omit_if_auto(
+    base_url: &str,
+    model: &str,
+    configured_strategy: &str,
+    retried_without_thinking: bool,
+) -> bool {
+    if !retried_without_thinking || configured_strategy != STRATEGY_AUTO || is_dashscope(base_url) {
+        return false;
+    }
+    let key = cache_key(base_url, model);
+    if let Ok(mut guard) = capability_cache().lock() {
+        let next = match guard.get(&key).copied() {
+            Some(CachedModelCapability::Known(mut profile)) => {
+                profile.preferred_strategy = STRATEGY_OMIT;
+                CachedModelCapability::Known(profile)
+            }
+            Some(CachedModelCapability::Unknown {
+                observed_reasoning_truncation,
+                ..
+            }) => CachedModelCapability::Unknown {
+                observed_reasoning_truncation,
+                fallback_omit: true,
+            },
+            None => CachedModelCapability::Unknown {
+                observed_reasoning_truncation: false,
+                fallback_omit: true,
+            },
+        };
+        guard.insert(key, next);
+        return true;
+    }
+    false
+}
+
 pub fn mark_model_reasoning_truncation(base_url: &str, model: &str) {
     let key = cache_key(base_url, model);
     if let Ok(mut guard) = capability_cache().lock() {
         match guard.get(&key).copied() {
             Some(CachedModelCapability::Known(_)) => {}
-            _ => {
+            Some(CachedModelCapability::Unknown { fallback_omit, .. }) => {
                 guard.insert(
                     key,
                     CachedModelCapability::Unknown {
                         observed_reasoning_truncation: true,
+                        fallback_omit,
+                    },
+                );
+            }
+            None => {
+                guard.insert(
+                    key,
+                    CachedModelCapability::Unknown {
+                        observed_reasoning_truncation: true,
+                        fallback_omit: false,
                     },
                 );
             }
@@ -501,7 +556,8 @@ pub fn strategy_uses_reasoning_tokens(
     if matches!(
         cached,
         Some(CachedModelCapability::Unknown {
-            observed_reasoning_truncation: true
+            observed_reasoning_truncation: true,
+            ..
         })
     ) {
         return true;
@@ -515,6 +571,7 @@ pub fn strategy_uses_reasoning_tokens(
             Some(CachedModelCapability::Known(profile)) => profile.uses_reasoning_tokens,
             Some(CachedModelCapability::Unknown {
                 observed_reasoning_truncation,
+                ..
             }) => observed_reasoning_truncation,
             None => false,
         },
@@ -691,16 +748,17 @@ fn normalize_thinking_strategy(strategy: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_thinking_strategy, disabled_thinking_controls, effective_thinking_strategy,
-        get_cached_model_capability, get_cached_model_vision_support, is_thinking_only_model,
-        is_unsupported_image_error, is_valid_thinking_strategy, mark_model_reasoning_truncation,
-        mark_model_vision_unsupported, parse_model_reasoning_profile, parse_model_vision_support,
-        should_probe_models_capability, should_retry_without_unsupported_thinking,
-        store_cached_model_capability, store_cached_model_vision_support,
-        strategy_uses_reasoning_tokens, thinking_strategy_candidates, CachedModelCapability,
-        ModelReasoningProfile, STRATEGY_AUTO, STRATEGY_DASHSCOPE_ENABLE_THINKING, STRATEGY_OMIT,
-        STRATEGY_OPENROUTER_REASONING_LOW, STRATEGY_OPENROUTER_REASONING_MINIMAL,
-        STRATEGY_OPENROUTER_REASONING_NONE, STRATEGY_THINKING_DISABLED,
+        apply_thinking_strategy, cache_thinking_fallback_omit_if_auto, disabled_thinking_controls,
+        effective_thinking_strategy, get_cached_model_capability, get_cached_model_vision_support,
+        is_thinking_only_model, is_unsupported_image_error, is_valid_thinking_strategy,
+        mark_model_reasoning_truncation, mark_model_vision_unsupported,
+        parse_model_reasoning_profile, parse_model_vision_support, should_probe_models_capability,
+        should_retry_without_unsupported_thinking, store_cached_model_capability,
+        store_cached_model_vision_support, strategy_uses_reasoning_tokens,
+        thinking_strategy_candidates, CachedModelCapability, ModelReasoningProfile, STRATEGY_AUTO,
+        STRATEGY_DASHSCOPE_ENABLE_THINKING, STRATEGY_OMIT, STRATEGY_OPENROUTER_REASONING_LOW,
+        STRATEGY_OPENROUTER_REASONING_MINIMAL, STRATEGY_OPENROUTER_REASONING_NONE,
+        STRATEGY_THINKING_DISABLED,
     };
     use serde_json::json;
 
@@ -987,6 +1045,7 @@ mod tests {
             unknown_model,
             CachedModelCapability::Unknown {
                 observed_reasoning_truncation: false,
+                fallback_omit: false,
             },
         );
         assert!(!strategy_uses_reasoning_tokens(
@@ -1015,6 +1074,102 @@ mod tests {
             STRATEGY_OPENROUTER_REASONING_NONE,
             None,
         ));
+    }
+
+    #[test]
+    fn caches_thinking_fallback_omit_for_auto_and_preserves_truncation_flag() {
+        let gateway = "https://generic-compat-cache.invalid/v1";
+        let model = "gpt-compat-fallback";
+
+        // 首次 auto 策略默认会发 enable_thinking=false。
+        assert_eq!(
+            effective_thinking_strategy(gateway, model, STRATEGY_AUTO),
+            STRATEGY_DASHSCOPE_ENABLE_THINKING
+        );
+
+        // 非 auto 或未触发回退时不写入缓存。
+        assert!(!cache_thinking_fallback_omit_if_auto(
+            gateway,
+            model,
+            STRATEGY_THINKING_DISABLED,
+            true
+        ));
+        assert!(!cache_thinking_fallback_omit_if_auto(
+            gateway,
+            model,
+            STRATEGY_AUTO,
+            false
+        ));
+        assert!(!cache_thinking_fallback_omit_if_auto(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            model,
+            STRATEGY_AUTO,
+            true
+        ));
+        assert_eq!(
+            effective_thinking_strategy(gateway, model, STRATEGY_AUTO),
+            STRATEGY_DASHSCOPE_ENABLE_THINKING
+        );
+
+        // 已有截断观察标记时，缓存 STRATEGY_OMIT 回退必须保留 observed_reasoning_truncation。
+        mark_model_reasoning_truncation(gateway, model);
+        assert!(cache_thinking_fallback_omit_if_auto(
+            gateway,
+            model,
+            STRATEGY_AUTO,
+            true
+        ));
+        assert_eq!(
+            effective_thinking_strategy(gateway, model, STRATEGY_AUTO),
+            STRATEGY_OMIT
+        );
+        assert_eq!(
+            get_cached_model_capability(gateway, model),
+            Some(CachedModelCapability::Unknown {
+                observed_reasoning_truncation: true,
+                fallback_omit: true,
+            })
+        );
+        assert!(strategy_uses_reasoning_tokens(
+            false,
+            STRATEGY_OMIT,
+            get_cached_model_capability(gateway, model),
+        ));
+
+        // 切换模型、切换 Base URL 或用户改选手选策略时，不受该缓存影响。
+        assert_eq!(
+            effective_thinking_strategy(gateway, "other-model", STRATEGY_AUTO),
+            STRATEGY_DASHSCOPE_ENABLE_THINKING
+        );
+        assert_eq!(
+            effective_thinking_strategy("https://another-gateway.invalid/v1", model, STRATEGY_AUTO),
+            STRATEGY_DASHSCOPE_ENABLE_THINKING
+        );
+        assert_eq!(
+            effective_thinking_strategy(gateway, model, STRATEGY_THINKING_DISABLED),
+            STRATEGY_THINKING_DISABLED
+        );
+
+        // 反向顺序：先缓存 fallback_omit，后续观察到截断也应同时保留两项标记。
+        let second_model = "gpt-compat-fallback-then-truncate";
+        assert!(cache_thinking_fallback_omit_if_auto(
+            gateway,
+            second_model,
+            STRATEGY_AUTO,
+            true
+        ));
+        mark_model_reasoning_truncation(gateway, second_model);
+        assert_eq!(
+            get_cached_model_capability(gateway, second_model),
+            Some(CachedModelCapability::Unknown {
+                observed_reasoning_truncation: true,
+                fallback_omit: true,
+            })
+        );
+        assert_eq!(
+            effective_thinking_strategy(gateway, second_model, STRATEGY_AUTO),
+            STRATEGY_OMIT
+        );
     }
 
     #[test]

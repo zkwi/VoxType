@@ -5,7 +5,17 @@ pub(super) const ASR_CONNECTION_CLOSED_MESSAGE: &str =
 
 pub(super) fn classify_asr_error(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if error.contains("认证")
+    if error == ASR_CONNECT_TIMEOUT_MESSAGE
+        || error == crate::aliyun_asr::ALIYUN_CONNECT_TIMEOUT_MESSAGE
+    {
+        "ASR_CONNECT_TIMEOUT"
+    } else if error.contains("无法连接豆包 ASR")
+        || error.contains("连接豆包 ASR 失败")
+        || error.contains("无法连接阿里云 ASR")
+        || error.contains("连接阿里云 ASR 失败")
+    {
+        "ASR_CONNECT_FAILED"
+    } else if error.contains("认证")
         || error.contains("权限")
         || error.contains("App Key")
         || error.contains("Access Key")
@@ -16,13 +26,12 @@ pub(super) fn classify_asr_error(error: &str) -> &'static str {
         || error.contains("阿里云 ASR 认证")
     {
         "ASR_AUTH_MISSING"
-    } else if error == ASR_CONNECT_TIMEOUT_MESSAGE
-        || error == crate::aliyun_asr::ALIYUN_CONNECT_TIMEOUT_MESSAGE
-    {
-        "ASR_CONNECT_TIMEOUT"
     } else if error == ASR_FINAL_TIMEOUT_MESSAGE || error.contains("最终结果超时") {
         "ASR_FINAL_TIMEOUT"
-    } else if error.contains("发送") && error.contains("超时") {
+    } else if (error.contains("发送") && error.contains("超时"))
+        || error.contains("数据包超时")
+        || error.contains("45000081")
+    {
         "ASR_NETWORK_FAILED"
     } else if error == ASR_CONNECTION_CLOSED_MESSAGE
         || error.contains("连接已结束")
@@ -37,11 +46,7 @@ pub(super) fn classify_asr_error(error: &str) -> &'static str {
         || lower.contains("unexpected eof")
     {
         "ASR_CONNECTION_CLOSED"
-    } else if error.contains("无法连接豆包 ASR")
-        || error.contains("连接豆包 ASR 失败")
-        || error.contains("无法连接阿里云 ASR")
-        || error.contains("连接阿里云 ASR 失败")
-        || lower.contains("dns")
+    } else if lower.contains("dns")
         || lower.contains("resolve")
         || lower.contains("connect")
         || lower.contains("proxy")
@@ -78,21 +83,39 @@ pub(super) fn friendly_asr_connection_error(error: &str) -> String {
     {
         "无法连接豆包 ASR 服务，请检查网络、代理或防火墙设置。".to_string()
     } else {
-        "连接豆包 ASR 失败，请检查网络环境和豆包认证配置。".to_string()
+        "连接豆包 ASR 失败，请检查网络、代理或服务状态后重试。".to_string()
     }
 }
 
 pub(super) fn friendly_asr_service_error(code: i32) -> String {
-    if (400..500).contains(&code) || (40_000_000..50_000_000).contains(&code) {
-        format!(
+    match code {
+        45_000_001 => {
+            "豆包 ASR 请求参数无效（错误码 45000001）。请检查请求参数或语种配置后重试。".to_string()
+        }
+        45_000_002 => {
+            "豆包 ASR 未收到有效音频数据（错误码 45000002）。请检查麦克风输入设备并重试。"
+                .to_string()
+        }
+        45_000_081 => {
+            "豆包 ASR 等待音频数据包超时（错误码 45000081）。请检查网络连接后重试。".to_string()
+        }
+        45_000_151 => {
+            "豆包 ASR 音频格式不受支持（错误码 45000151）。请检查麦克风采样率或声道设置后重试。"
+                .to_string()
+        }
+        45_000_000..=45_999_999 => format!(
+            "豆包 ASR 请求失败，错误码 {}。请稍后重试，或检查录音设备与请求配置。",
+            code
+        ),
+        55_000_031 => "豆包 ASR 服务当前繁忙（错误码 55000031）。请稍后重试。".to_string(),
+        400..=499 | 40_000_000..=44_999_999 | 46_000_000..=49_999_999 => format!(
             "豆包 ASR 认证或权限校验失败，错误码 {}。请检查 API Key（或 App Key / Access Key）、Resource ID 和服务权限。",
             code
-        )
-    } else {
-        format!(
+        ),
+        _ => format!(
             "豆包 ASR 服务返回错误码 {}。请稍后重试，或检查网络与豆包控制台配置。",
             code
-        )
+        ),
     }
 }
 
@@ -125,6 +148,41 @@ mod tests {
         assert!(service_auth_error.contains("权限"));
         assert!(service_auth_error.contains("API Key"));
         assert_eq!(classify_asr_error(&service_auth_error), "ASR_AUTH_MISSING");
+    }
+
+    #[test]
+    fn generic_handshake_failures_classify_as_connect_failed_instead_of_auth_missing() {
+        let doubao_502 = friendly_asr_connection_error("HTTP error: 502 Bad Gateway");
+        assert!(doubao_502.contains("连接豆包 ASR 失败"));
+        assert_eq!(classify_asr_error(&doubao_502), "ASR_CONNECT_FAILED");
+
+        let doubao_dns = friendly_asr_connection_error("dns lookup failed");
+        assert_eq!(classify_asr_error(&doubao_dns), "ASR_CONNECT_FAILED");
+
+        assert_eq!(
+            classify_asr_error("连接阿里云 ASR 失败，请检查网络、代理或服务状态后重试。"),
+            "ASR_CONNECT_FAILED"
+        );
+    }
+
+    #[test]
+    fn doubao_4500xxxx_business_codes_do_not_misclassify_as_auth_missing() {
+        for (code, expected_hint) in [
+            (45_000_001, "请求参数无效"),
+            (45_000_002, "未收到有效音频"),
+            (45_000_081, "数据包超时"),
+            (45_000_151, "音频格式不受支持"),
+            (45_000_999, "请求失败"),
+            (55_000_031, "当前繁忙"),
+        ] {
+            let msg = friendly_asr_service_error(code);
+            assert!(msg.contains(expected_hint), "code={code}, msg={msg}");
+            assert_eq!(
+                classify_asr_error(&msg),
+                "ASR_NETWORK_FAILED",
+                "code={code}, msg={msg}"
+            );
+        }
     }
 
     #[test]

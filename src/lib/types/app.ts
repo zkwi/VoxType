@@ -167,6 +167,7 @@ export type SessionState = {
   phase: SessionPhase;
   message: string;
   error_code: string | null;
+  recovery_text?: string | null;
 };
 
 export type AsrFinalText = {
@@ -177,6 +178,7 @@ export type AsrFinalText = {
   error_code: string | null;
   warning: string | null;
   warning_code: string | null;
+  recovery_text?: string | null;
 };
 
 export type AsrOutputWarning = { generation: number; warning: string; warning_code: string | null };
@@ -220,6 +222,8 @@ export type AsrConnectionStatus =
   | "testing"
   | "tested_ok"
   | "tested_failed";
+
+export type LlmTestStatusTone = "idle" | "testing" | "success" | "error";
 
 export type TextContext = { text: string };
 

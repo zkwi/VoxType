@@ -55,6 +55,9 @@ See the troubleshooting guide for installation, permissions, or connection issue
 | Interim text appears in the caption | Keep speaking and wait for final output after stopping |
 | The caption reports a microphone startup failure | Check Windows permissions or the input device, then retry |
 | VoxType says it copied the text | Press `Ctrl + V` if the target app did not paste it |
+| Clipboard write or paste fails | Open Home's **Temporary recovery text** card to retry **Copy text** or expand and copy manually |
+
+See [Troubleshooting](docs/wiki/Troubleshooting-English.md) for common Doubao error codes (`45000002`, `45000081`, `45000151`, `55000031`) and clipboard lock diagnostics.
 
 ## 3. Configuration at a glance
 
@@ -72,7 +75,7 @@ For standard Doubao access, select the hourly or concurrent resource plan availa
 
 Speech recognition is enough for basic dictation. Under Speech & Polishing → AI polishing, you can test the model connection, enable polishing, and set its minimum length; auto-adaptation prefers the model's lowest supported reasoning tier (or compatible off strategy) and reserves extra polishing output headroom for models that still emit reasoning tokens, falling back to the original transcript if truncated, unusually short, or unusually long. In Vocabulary & Context, you can edit the system prompt and user prompt template, preview the prompt, or restore the default.
 
-Choose Natural, Formal, or Proofread only under AI polishing. Press an enabled trigger again while VoxType is polishing to output the original transcript immediately. When polishing changes the text, Home lets you compare or copy the original until you hide the window or start another recording.
+Choose Natural, Formal, or Proofread only under AI polishing. Once polishing starts (even before the floating caption switches to the polishing label), press an enabled trigger again to skip polishing immediately and output the original transcript. When polishing changes the text, Home lets you compare or copy the original until you hide the window or start another recording.
 
 After dictating from the tray, you can open Home to recover the original transcript. Hiding the main window again clears the preview.
 
@@ -85,8 +88,10 @@ After dictating from the tray, you can open Home to recover the original transcr
 | Right Ctrl | Off | Release Right Ctrl to toggle recording when enabled |
 | Middle mouse | Off | Press the middle button to toggle recording when enabled |
 | Paste method | `Ctrl + V` | Also supports `Shift + Insert` and clipboard-only output |
-| Restore clipboard after paste | On | VoxType tries to restore previous contents, skipping restore if newer clipboard data is detected |
+| Restore clipboard after paste | On | VoxType tries to restore previous contents, checking both clipboard sequence and text so restore is skipped only when newer data is copied |
 | Mute system audio during recording | Off | Enable in Microphone settings to mute until recording ends |
+
+A `700ms` accidental-press guard applies right after stopping recording so a quick double press does not discard the dictation; pressing an enabled trigger after that window interrupts waiting and starts a new recording.
 
 Backup triggers pause while you capture a new main shortcut. They resume when capture ends or loses focus.
 
@@ -131,7 +136,7 @@ These are the default locations for installed builds. Existing config or stats f
 | LLM editing | Final recognition text meeting the length threshold, plus enabled reference context (compressed screenshot by default with automatic OCR fallback on text-only models, or budget-compacted OCR text in OCR mode) |
 | Manual hotword generation | Local history snippets used to extract candidates |
 
-Windows captures the screen and performs OCR locally without writing screenshots or screen text to config, logs, or stats; data is only transmitted for the active turn when enabled. Clipboard snapshots are temporary, and you can clear the latest transcription preview from Home.
+Windows captures the screen and performs OCR locally without writing screenshots or screen text to config, logs, or stats; data is only transmitted for the active turn when enabled. Clipboard snapshots are kept only for the active paste and a short-lived in-memory cache (5-minute TTL, cleared immediately when the clipboard changes, restore is turned off, clipboard-only mode is used, or you copy manually). Both the Home transcript preview and the **Temporary recovery text** fallback shown on clipboard write failure live in session memory only—never written to logs, stats, or disk—and clear automatically on the next recording, next successful output, or manual clear.
 
 Privacy & local data offers controls to clear recent context, hotword history, and stats. The provider manages retention of any data it has already received.
 

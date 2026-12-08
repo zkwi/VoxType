@@ -1,10 +1,11 @@
 use crate::config::{self, AppConfig};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const MAX_ENTRY_CHARS: usize = 2_000;
+static HOTWORD_HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutoHotwordStatus {
@@ -59,16 +60,22 @@ fn append_transcript_with_config(
     }
 
     let path = history_path_for_config(config_path);
+    let _lock = HOTWORD_HISTORY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut entries = load_entries_from_path(&path);
     entries.push(HotwordHistoryEntry {
         created_at: Utc::now().to_rfc3339(),
         text,
     });
     let entries = trim_entries_to_max_chars(entries, config.auto_hotwords.max_history_chars);
-    write_entries_to_path(&path, &entries)
+    write_entries_to_path_unlocked(&path, &entries)
 }
 
 fn clear_history_at(path: &Path) -> Result<(), String> {
+    let _lock = HOTWORD_HISTORY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if path.exists() {
         std::fs::remove_file(path).map_err(|err| format!("清空自动热词采集文本失败: {}", err))?;
     }
@@ -135,19 +142,19 @@ fn load_entries_from_path(path: &Path) -> Vec<HotwordHistoryEntry> {
         .unwrap_or_default()
 }
 
-fn write_entries_to_path(path: &Path, entries: &[HotwordHistoryEntry]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("创建自动热词历史目录失败: {}", err))?;
-    }
-    let mut file =
-        std::fs::File::create(path).map_err(|err| format!("写入自动热词历史失败: {}", err))?;
+fn write_entries_to_path_unlocked(
+    path: &Path,
+    entries: &[HotwordHistoryEntry],
+) -> Result<(), String> {
+    let mut payload = String::new();
     for entry in entries {
         let line = serde_json::to_string(entry)
             .map_err(|err| format!("序列化自动热词历史失败: {}", err))?;
-        writeln!(file, "{}", line).map_err(|err| format!("写入自动热词历史失败: {}", err))?;
+        payload.push_str(&line);
+        payload.push('\n');
     }
-    Ok(())
+    config::write_file_atomically(path, payload.as_bytes())
+        .map_err(|err| format!("写入自动热词历史失败: {}", err))
 }
 
 fn trim_entries_to_max_chars(
@@ -295,5 +302,42 @@ mod tests {
         assert!(status.enabled);
         assert_eq!(status.entry_count, 1);
         assert_eq!(status.total_chars, 7);
+    }
+
+    #[test]
+    fn concurrent_history_appends_are_serialized_and_atomic() {
+        let fixture = TempConfigPath::new("concurrent");
+        let config_path = fixture.path().clone();
+        let mut config = AppConfig::default();
+        config.auto_hotwords.enabled = true;
+        config.auto_hotwords.max_history_chars = 5_000;
+
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let path = config_path.clone();
+            let cfg = config.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..5usize {
+                    append_transcript_with_config(&path, &cfg, &format!("term_{idx}_{round}"))
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let status = status_at(&config_path, &config);
+        assert_eq!(status.entry_count, 20);
+        let history_dir = history_path_for_config(&config_path)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let leftovers: Vec<_> = std::fs::read_dir(&history_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

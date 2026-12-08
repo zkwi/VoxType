@@ -2,6 +2,7 @@ import { onMount } from "svelte";
 import { browser } from "$app/env";
 import { createAutoHotwordsController } from "$lib/app/autoHotwordsController.svelte";
 import { createConfigController } from "$lib/app/configController.svelte";
+import { createConfirmController } from "$lib/app/confirmController.svelte";
 import { createDiagnosticsController } from "$lib/app/diagnosticsController.svelte";
 import { createHotkeyCaptureController } from "$lib/app/hotkeyCaptureController.svelte";
 import { createLlmAutoAdaptController } from "$lib/app/llmAutoAdaptController.svelte";
@@ -36,7 +37,8 @@ import {
   hasAuth as configHasAuth,
   hasLlmApiConfig as configHasLlmApiConfig,
   isConfigError,
-  isErrorStatus as isUserErrorStatus,
+  isConfigErrorCode,
+  isSessionErrorState,
   requiresAsrAuth as configRequiresAsrAuth,
   settingsPanelForError,
   settingsPanelForSetupAction,
@@ -91,6 +93,7 @@ import {
 } from "$lib/utils/sessionState";
 import { userFacingInvokeFailure } from "$lib/utils/userFacingErrors";
 import { invokeErrorCode, outputWarningText } from "$lib/utils/statusCodes";
+import { copyRecoveryTextWithFallback } from "$lib/utils/recoveryClipboard";
 import {
   formatHours,
   formatNumber as formatNumberForLanguage,
@@ -121,6 +124,7 @@ import type {
   AudioQualityDiagnostic,
   ConfigMigrationCandidate,
   LastSessionOutcome,
+  LlmTestStatusTone,
   LoadedConfig,
   LocalDataStatus,
   PersistConfigOptions,
@@ -140,6 +144,14 @@ export function documentLanguageTag(value: Language): string {
   if (value === "zh-TW") return "zh-Hant";
   if (value === "zh-CN") return "zh-Hans";
   return "en";
+}
+
+export function interpolateCopy(template: string, values: Record<string, string> = {}) {
+  let value = template;
+  for (const [name, replacement] of Object.entries(values)) {
+    value = value.replaceAll(`{${name}}`, () => replacement);
+  }
+  return value;
 }
 
 export function busyPhaseHintKey(phase: SessionPhase): CopyKey | null {
@@ -171,6 +183,7 @@ export function createVoxTypeController() {
   let sessionPhase = $state<SessionPhase>("idle");
   let sessionErrorCode = $state<string | null>(null);
   let lastSessionOutcome = $state<LastSessionOutcome>(null);
+  let recoveryText = $state<string | null>(null);
   let lastAudioQualityDiagnostic = $state<AudioQualityDiagnostic | null>(null);
   let language = $state<Language>("zh-CN");
   let statusMessage = $state(copy["zh-CN"].bridgeLoading);
@@ -215,15 +228,18 @@ export function createVoxTypeController() {
   let asrTestedConfigFingerprint = $state("");
   let testingLlm = $state(false);
   let llmTestStatusMessage = $state("");
+  let llmTestStatusTone = $state<LlmTestStatusTone>("idle");
   let llmTestHistory = $state<LlmTestRecord[]>(browser ? readLlmTestHistory(localStorage) : []);
   let llmAutoAdaptTestedFingerprint = $state("");
   let testingScreenContext = $state(false);
   let screenContextTestResult = $state<ScreenContextTestResult | null>(null);
   let validationErrors = $state<Record<string, string>>({});
+  const confirmDialog = createConfirmController();
   let llmAutoAdapt: ReturnType<typeof createLlmAutoAdaptController>;
   const autoHotwords = createAutoHotwordsController({
     getConfig: () => config,
     t,
+    formatNumber,
     fieldError,
     effectiveHotwords,
     getStatusMessage: () => statusMessage,
@@ -232,14 +248,14 @@ export function createVoxTypeController() {
     },
     showActionNotice: notifications.show,
     safeInvoke,
-    canConfirm: () => browser,
+    requestConfirm: confirmDialog.ask,
   });
   const privacy = createPrivacyController({
     t,
     safeInvoke,
     getStatusMessage: () => statusMessage,
     showActionNotice: notifications.show,
-    canConfirm: () => browser,
+    requestConfirm: confirmDialog.ask,
     refreshStats,
     refreshAutoHotwordStatus: autoHotwords.refreshStatus,
   });
@@ -325,6 +341,9 @@ export function createVoxTypeController() {
     getConfig: () => config,
     applyLoadedConfig,
     safeInvoke,
+    hasPendingConfigChanges: () => settingsDirty || configController.saving,
+    hasConfigSaveError: () => Boolean(configController.lastSaveError),
+    flushPendingConfig: configController.flushPendingSave,
     retryFailedSave: configController.retryFailedSave,
     discardUnsavedChanges: configController.discardUnsavedChanges,
   });
@@ -368,6 +387,9 @@ export function createVoxTypeController() {
     setLlmTestStatusMessage: (message) => {
       llmTestStatusMessage = message;
     },
+    setLlmTestStatusTone: (tone) => {
+      llmTestStatusTone = tone;
+    },
     recordLlmTestResult: (record) => {
       llmTestHistory = appendLlmTestRecord(llmTestHistory, { ...record, testedAt: Date.now() });
       if (browser) saveLlmTestHistory(localStorage, llmTestHistory);
@@ -387,6 +409,10 @@ export function createVoxTypeController() {
     getTestStatusMessage: () => llmTestStatusMessage,
     setTestStatusMessage: (message) => {
       llmTestStatusMessage = message;
+    },
+    getTestStatusTone: () => llmTestStatusTone,
+    setTestStatusTone: (tone) => {
+      llmTestStatusTone = tone;
     },
     getTestedFingerprint: () => llmAutoAdaptTestedFingerprint,
     setTestedFingerprint: (fingerprint) => {
@@ -421,6 +447,9 @@ export function createVoxTypeController() {
     },
     setLastOutcome: (value) => {
       lastSessionOutcome = value;
+    },
+    setRecoveryText: (value) => {
+      recoveryText = value;
     },
     setLastAudioQualityDiagnostic: (value) => {
       lastAudioQualityDiagnostic = value;
@@ -512,7 +541,9 @@ export function createVoxTypeController() {
           void refreshSetupStatus(false);
         },
         showClosePrompt: windows.showClosePrompt,
-        showConfigExitGuard: windows.showSaveFailurePrompt,
+        showConfigExitGuard: (request) => {
+          void windows.handleConfigExitGuard(request);
+        },
         handleMainWindowHidden,
         handleMainWindowShown,
         checkForUpdate: () => {
@@ -527,6 +558,7 @@ export function createVoxTypeController() {
     if (unlisteners.length) logFrontendEvent(`listeners registered mode=${frontendMode()}`);
     return () => {
       hotkeyCapture.cancelCapture();
+      confirmDialog.dispose();
       notifications.dispose();
       if (succeededIdleTimer !== undefined) window.clearTimeout(succeededIdleTimer);
       configController.dispose();
@@ -543,7 +575,7 @@ export function createVoxTypeController() {
   });
 
   let configExitGuardActive = $derived(
-    shouldProtectUnsavedChanges(settingsDirty, configController.lastSaveError),
+    shouldProtectUnsavedChanges(settingsDirty, configController.lastSaveError, configController.saving),
   );
   let derivedSetupStatusItems = $derived.by((): SetupStatusItem[] => {
     const localStatus = localSetupStatusFromConfig(config);
@@ -562,7 +594,7 @@ export function createVoxTypeController() {
   let derivedSetupWarningCount = $derived(
     setupStatusLoading && !setupStatus
       ? 0
-      : derivedSetupStatusItems.filter((item) => !item.ok).length,
+      : derivedSetupStatusItems.filter((item) => !item.ok && !item.checking).length,
   );
   let localizedSetupWarnings = $derived(
     localizeSetupWarnings(setupStatus?.warnings ?? [], t),
@@ -609,10 +641,10 @@ export function createVoxTypeController() {
     const startedAt = performance.now();
     logFrontendEvent(`bootstrap started mode=${frontendMode()}`);
     try {
-      await maybeMigrateLegacyConfig();
       await loadAll();
       await hydrateSession();
       void updates.maybeAutoCheck();
+      void maybeMigrateLegacyConfig();
       logFrontendEvent(
         `bootstrap completed mode=${frontendMode()} elapsed_ms=${Math.round(performance.now() - startedAt)} config_exists=${configExists} recording=${recording}`,
       );
@@ -633,11 +665,7 @@ export function createVoxTypeController() {
     delete document.body.dataset.voxtypeMode;
   }
   function t(key: CopyKey, values: Record<string, string> = {}) {
-    let value = copy[language][key];
-    for (const [name, replacement] of Object.entries(values)) {
-      value = value.replace(`{${name}}`, replacement);
-    }
-    return value;
+    return interpolateCopy(copy[language][key], values);
   }
 
   function isAppLanguage(value: string | null): value is Language {
@@ -659,19 +687,38 @@ export function createVoxTypeController() {
     overlay.refreshLanguage();
   }
 
+  function refreshLocalizedStatusMessage() {
+    if (configLoadState === "failed") {
+      statusMessage = t("configLoadFailed");
+      return;
+    }
+    if (!configLoaded) {
+      statusMessage = hasTauriApi() ? t("bridgeLoading") : t("browserPreview");
+      return;
+    }
+    if (isSessionErrorState(sessionPhase, sessionErrorCode)) {
+      statusMessage = userErrorMessage(sessionErrorCode, "");
+      return;
+    }
+    if (sessionPhase !== "idle") {
+      statusMessage = sessionPhaseMessage(sessionPhase);
+      return;
+    }
+    if (requiresAsrAuth()) {
+      statusMessage = setupRequiredMessage();
+      return;
+    }
+    statusMessage = sessionPhaseMessage("idle");
+  }
+
   function setLanguage(value: string) {
     if (!isAppLanguage(value)) return;
     language = value;
     syncDocumentLanguage(value);
     localStorage.setItem("voxtype-language", value);
     syncTrayLanguage(value);
-    if (
-      statusMessage === copy["zh-CN"].bridgeLoading ||
-      statusMessage === copy["zh-TW"].bridgeLoading ||
-      statusMessage === copy.en.bridgeLoading
-    ) {
-      statusMessage = t("bridgeLoading");
-    }
+    refreshLocalizedStatusMessage();
+    configController.refreshLocalizedErrors();
   }
 
   function syncTrayLanguage(value: Language) {
@@ -711,12 +758,16 @@ export function createVoxTypeController() {
     if (!candidate) return;
     const dismissedKey = migrationDismissedKey(candidate);
     if (localStorage.getItem(dismissedKey) === "1") return;
-    const confirmed = window.confirm(
-      t("configMigrationConfirm", {
+    const confirmed = await confirmDialog.ask({
+      title: t("configMigrationTitle"),
+      body: t("configMigrationConfirm", {
         source: candidate.source_path,
         target: candidate.target_path,
       }),
-    );
+      confirmLabel: t("configMigrationConfirmAction"),
+      cancelLabel: t("closePromptCancel"),
+      tone: "primary",
+    });
     if (!confirmed) {
       localStorage.setItem(dismissedKey, "1");
       return;
@@ -728,6 +779,13 @@ export function createVoxTypeController() {
     );
     if (migrated) {
       localStorage.removeItem(dismissedKey);
+      configLoadState = configLoadStateForResult(migrated);
+      applyLoadedConfig(migrated);
+      snapshot = { ...snapshot, hotkey: migrated.data.hotkey };
+      syncSetupStatusFromConfig(migrated.data);
+      void refreshSetupStatus(false);
+      void autoHotwords.refreshStatus();
+      void privacy.refreshStatus();
       notifications.show(t("configMigrationCompleted"), "success");
     } else {
       notifications.show(t("operationFailedGeneric"), "error");
@@ -755,6 +813,35 @@ export function createVoxTypeController() {
       logFrontendError(`copy last outcome text failed: ${formatFrontendError(error)}`);
       notifications.show(statusMessage, "error");
       return false;
+    }
+  }
+
+  async function copyRecoveryText() {
+    if (!recoveryText) return false;
+    const copied = await copyRecoveryTextWithFallback({
+      text: recoveryText,
+      tryBackendCopy: hasTauriApi()
+        ? async () => (await invoke<boolean | unknown>("copy_recovery_text")) !== false
+        : undefined,
+      tryBrowserCopy: browser && navigator.clipboard?.writeText
+        ? (value) => navigator.clipboard.writeText(value)
+        : undefined,
+      onError: (stage, error) => {
+        logFrontendError(`copy recovery text via ${stage} failed: ${formatFrontendError(error)}`);
+      },
+    });
+    if (copied) {
+      notifications.show(t("recoveryTextCopied"), "success");
+      return true;
+    }
+    notifications.show(t("recoveryTextCopyFailed"), "error");
+    return false;
+  }
+
+  async function clearRecoveryText() {
+    recoveryText = null;
+    if (hasTauriApi()) {
+      await safeInvoke<void>("clear_recovery_text", undefined, true);
     }
   }
 
@@ -1122,11 +1209,28 @@ export function createVoxTypeController() {
     notifications.show(t("hotwordsTidied"), "success");
   }
 
-  function clearHotwords() {
-    if (!browser || window.confirm(t("clearHotwordsConfirm"))) {
-      config.context.hotwords = [];
-      notifications.show(t("hotwordsCleared"), "success");
+  let clearingHotwords = false;
+
+  async function clearHotwords() {
+    if (hotwordCount() === 0 || clearingHotwords) return;
+    if (browser) {
+      clearingHotwords = true;
+      let confirmed = false;
+      try {
+        confirmed = await confirmDialog.ask({
+          title: t("clearHotwords"),
+          body: t("clearHotwordsConfirm"),
+          confirmLabel: t("confirmClearAction"),
+          cancelLabel: t("closePromptCancel"),
+          tone: "danger",
+        });
+      } finally {
+        clearingHotwords = false;
+      }
+      if (!confirmed) return;
     }
+    config.context.hotwords = [];
+    notifications.show(t("hotwordsCleared"), "success");
   }
 
   function updatePromptContext(value: string) {
@@ -1211,12 +1315,14 @@ export function createVoxTypeController() {
     return formatNumberForLanguage(value, language);
   }
   function inputStatus(): "idle" | "listening" | "error" {
-    if (sessionPhase === "failed" || isErrorStatus(statusMessage)) return "error";
+    if (isSessionErrorState(sessionPhase, sessionErrorCode)) return "error";
     return recording || isSessionBusy() ? "listening" : "idle";
   }
   function inputStatusLabel() {
     const status = inputStatus();
-    if (status === "error") return isConfigError(statusMessage) ? t("setupRequired") : t("inputError");
+    if (status === "error") {
+      return isConfigErrorCode(sessionErrorCode) || requiresAsrAuth() ? t("setupRequired") : t("inputError");
+    }
     if (sessionPhase === "starting") return t("sessionStarting");
     if (sessionPhase === "stopping") return t("sessionStopping");
     if (sessionPhase === "waiting_final_result") return t("sessionWaitingFinal");
@@ -1236,7 +1342,7 @@ export function createVoxTypeController() {
     return configController.configSaveState(isOverlay);
   }
   function formatSavedHours(hours: number) {
-    return formatSavedHoursForLanguage(hours, language);
+    return formatSavedHoursForLanguage(hours, t);
   }
   function hasAuth(configValue = config) {
     return configHasAuth(configValue);
@@ -1288,7 +1394,7 @@ export function createVoxTypeController() {
   }
   function activeUserErrorActions() {
     if (inputStatus() !== "error") return [];
-    if (requiresAsrAuth() || isConfigError(statusMessage)) return actionsForUserError("ASR_AUTH_MISSING");
+    if (requiresAsrAuth() || isConfigErrorCode(sessionErrorCode)) return actionsForUserError("ASR_AUTH_MISSING");
     return actionsForUserError(sessionErrorCode);
   }
   function handleUserErrorAction(action: UserErrorAction) {
@@ -1313,9 +1419,6 @@ export function createVoxTypeController() {
         break;
     }
   }
-  function isErrorStatus(message: string) {
-    return isUserErrorStatus(message);
-  }
   function appShellProps() {
     return {
       uiCompact,
@@ -1323,6 +1426,7 @@ export function createVoxTypeController() {
       selectedSection: settingsNav.selectedSection,
       language,
       recording,
+      sessionBusy: isSessionBusy(),
       configSaveState: configSaveState(),
       configSaveError: configController.lastSaveError,
       inputStatus: inputStatus(),
@@ -1362,9 +1466,11 @@ export function createVoxTypeController() {
       inputStatusDesc: inputStatusDesc(),
       requiresAsrAuth: requiresAsrAuth(),
       setupRequiredMessage,
+      activeErrorCode: sessionErrorCode,
       activeErrorDetail: activeUserErrorDetail(),
       activeErrorActions: activeUserErrorActions(),
       lastSessionOutcome,
+      recoveryText,
       lastAudioQualityDiagnostic,
       sessionBusy: isSessionBusy(),
       snapshotHotkey: snapshot.hotkey,
@@ -1393,6 +1499,7 @@ export function createVoxTypeController() {
       copyingDiagnosticReport: diagnostics.copyingReport,
       generatingAutoHotwords: autoHotwords.generating,
       clearingAutoHotwordHistory: autoHotwords.clearingHistory,
+      refreshingAutoHotwordStatus: autoHotwords.refreshingStatus,
       autoHotwordError: autoHotwords.error,
       showAutoHotwordDetails: autoHotwords.showDetails(),
       hasLlmApiConfig: hasLlmApiConfig(),
@@ -1403,6 +1510,7 @@ export function createVoxTypeController() {
       autoHotwordStatusText: autoHotwords.statusText(),
       llmApiStatusText: llmApiStatusText(),
       llmTestStatusText: llmTestStatusText(),
+      llmTestStatusTone: llmAutoAdapt.statusTone(),
       llmTestSummary,
       fieldError,
       candidateConfidenceLabel,
@@ -1425,7 +1533,9 @@ export function createVoxTypeController() {
       updateMetaText: updates.metaText,
       historySummaryCards: stats.historySummaryCards,
       recentSevenDayDisplayRows: stats.recentSevenDayDisplayRows,
+      historyHasData: stats.hasData(),
       privacyStatus: privacy.status,
+      privacyRefreshing: privacy.refreshing,
       privacyClearingRecentContext: privacy.clearingRecentContext,
       privacyClearingAutoHotwordHistory: privacy.clearingAutoHotwordHistory,
       privacyClearingUsageStats: privacy.clearingUsageStats,
@@ -1435,6 +1545,8 @@ export function createVoxTypeController() {
       onUserErrorAction: handleUserErrorAction,
       onCopyLastOutcomeText: copyLastOutcomeText,
       onClearLastOutcome: clearLastOutcome,
+      onCopyRecoveryText: copyRecoveryText,
+      onClearRecoveryText: clearRecoveryText,
       onToggleRecording: toggleRecordingFromUi,
       onSelectSection: settingsNav.selectSection,
       onUpdateHotwords: updateHotwords,
@@ -1537,10 +1649,22 @@ export function createVoxTypeController() {
         ? t("closePromptAskBody")
         : t("closePromptBody");
     },
-    get closePromptGotItLabel() { return t("closePromptGotIt"); },
+    get closePromptGotItLabel() {
+      return windows.closePromptBehavior === "ask_every_time"
+        ? t("closePromptGotIt")
+        : t("closePromptHideThisTime");
+    },
     get closePromptDontShowAgainLabel() { return t("closePromptDontShowAgain"); },
+    get closePromptEmphasizeDontShowAgain() { return windows.closePromptBehavior === "close_to_tray"; },
     get closePromptExitLabel() { return t("closePromptExit"); },
     get closePromptCancelLabel() { return t("closePromptCancel"); },
+    get confirmDialogVisible() { return confirmDialog.visible; },
+    get confirmDialogRequestId() { return confirmDialog.requestId; },
+    get confirmDialogTitle() { return confirmDialog.title; },
+    get confirmDialogBody() { return confirmDialog.body; },
+    get confirmDialogConfirmLabel() { return confirmDialog.confirmLabel; },
+    get confirmDialogCancelLabel() { return confirmDialog.cancelLabel; },
+    get confirmDialogTone() { return confirmDialog.tone; },
     get promptPreviewVisible() { return Boolean(promptPreviewText); },
     get promptPreviewTitle() { return t("promptPreviewDialogTitle"); },
     get promptPreviewText() { return promptPreviewText; },
@@ -1562,6 +1686,8 @@ export function createVoxTypeController() {
     retrySaveAndContinue: windows.retrySaveAndContinue,
     discardAndContinue: windows.discardAndContinue,
     cancelSaveFailurePrompt: windows.cancelSaveFailurePrompt,
+    confirmActionDialog: confirmDialog.confirm,
+    cancelActionDialog: confirmDialog.cancel,
     closePromptPreview,
     copyPromptPreview,
   };

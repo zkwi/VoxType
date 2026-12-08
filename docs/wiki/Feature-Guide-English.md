@@ -28,6 +28,7 @@ The Home page is for daily use:
 - Open the main shortcut, backup trigger, or microphone settings from their status controls. The idle settings summary links to recognition, polishing, vocabulary, and paste settings.
 - See the 24-hour and 7-day activity, input speed, estimated time saved, and all-time local totals. Choose **View usage details** to open Analytics.
 - After a successful input, temporarily view, copy, or immediately clear the latest recognized text in the current window. It is not written into usage stats, logs, or diagnostic reports, and is cleared when the window is hidden, the app exits, or a new recording starts.
+- If clipboard writing or automatic pasting fails, Home displays a **Temporary recovery text** fallback card in session memory only (never written to logs, stats, or disk), allowing you to retry **Copy text**, expand and copy manually, or **Clear** it; it also clears automatically on the next recording, next successful output, interruption, or next non-output error.
 - The main window shows only the latest error notice. Its originating recording counts toward a five-session window, a newer error restarts the count, and the notice clears when the sixth session starts or when closed manually.
 
 ## 3. Global Triggers
@@ -76,11 +77,11 @@ Tips:
 
 VoxType uses Doubao `bigmodel_async` WebSocket by default, and Alibaba Cloud FunASR can be selected from Speech & Polishing. Doubao can use a speech console API Key, the legacy App Key + Access Key flow, or a dedicated Volcengine Ark Agent Plan API Key. Each credential set is stored locally, while Agent Plan automatically uses its fixed endpoint and Doubao Streaming ASR 2.0 Resource ID. Both ASR providers share the same recording, caption, final text, LLM, clipboard, and stats workflow.
 
-Doubao mode keeps two-pass recognition enabled by default. Live captions are feedback only, while pasted output waits for Doubao's final package, prefers final `definite=true` utterances, and can use a highly overlapping final full text to recover missing head or tail words. Alibaba Cloud FunASR mode waits for `task-finished` and only uses final sentence text as output. If the connection closes early or the final wait times out, VoxType fails the session instead of pasting interim text. In Doubao mode, the main workflow forces two-pass recognition, utterance output, and `full` cumulative result delivery. First-word acceleration is disabled by default to prioritize beginning-word accuracy, while DDC semantic smoothing is enabled by default for light ASR-side smoothing on short and medium text.
+Doubao mode keeps two-pass recognition enabled by default. Live captions are feedback only, while pasted output waits for Doubao's final package, prefers final `definite=true` utterances (deduplicating heavily overlapping segments), and can use a highly overlapping final full text to recover missing head or tail words. Alibaba Cloud FunASR mode waits for `task-finished` and only uses final sentence text as output; a `task-failed` event aborts immediately with the real error, and `finish-task` is sent right after the final audio packet. If the connection closes early or the final wait times out, VoxType fails the session instead of pasting interim text. In Doubao mode, the main workflow forces two-pass recognition, utterance output, and `full` cumulative result delivery. First-word acceleration is disabled by default to prioritize beginning-word accuracy, while DDC semantic smoothing is enabled by default for light ASR-side smoothing on short and medium text.
 
-While a session is waiting for its final result, pressing any enabled input trigger interrupts the old session and immediately starts a new recording. A late result from the interrupted session cannot continue to polishing, paste, or stats.
+A `700ms` accidental-press guard applies right after stopping recording so a quick double press does not discard the dictation. After that `700ms` window, pressing any enabled input trigger while waiting for the final result interrupts the old session and immediately starts a new recording; a late result from the interrupted session cannot continue to polishing, paste, or stats.
 
-Once the caption shows that VoxType is polishing, press an enabled trigger again to output the original final transcript immediately.
+As soon as LLM polishing starts (without waiting for the `450ms` caption delay), press an enabled trigger again to abort polishing immediately and output the original final transcript.
 
 Quality and latency factors:
 
@@ -111,11 +112,13 @@ General & Shortcuts exposes:
 - `Ctrl+V`: default and suitable for most text fields.
 - `Shift+Insert`: useful for apps that intercept `Ctrl+V`.
 - Clipboard only: useful when you do not want VoxType to send paste keys.
-- Restore clipboard after paste: on by default. If the clipboard changes before the restore delay elapses (for example, you press `Ctrl+C` or start another dictation right away), VoxType skips restoring the stale snapshot so newer content is never overwritten.
+- Restore clipboard after paste: on by default. Before restoring, VoxType checks both the clipboard sequence number and current `CF_UNICODETEXT` content (normalizing `\r\n` and `\n` line endings). If Windows clipboard history or a sync tool re-synthesized the same dictated text during the restore delay, VoxType still restores your original clipboard; it skips restore only when newer text or non-text clipboard data is detected.
+- Snapshot caching and time budget: during consecutive dictations, if the clipboard sequence number has not changed, VoxType reuses a short-lived in-memory snapshot (5-minute TTL, `16 MiB` cap, cleared immediately on sequence mismatch, disabling restore, clipboard-only mode, or manual copy). Single-format overflows skip only that format so smaller formats are still preserved, and snapshot capture uses a `180ms` time budget to prevent large delayed-render formats from stalling paste.
+- Recovery fallback on write failure: if writing to the clipboard or pasting fails (for example, while another app or the lock screen holds the clipboard lock), Home keeps a **Temporary recovery text** card in session memory only (never logged or saved to disk) for one-click retry copy or manual selection, and clears it automatically on the next recording or successful output.
 
 Low-level clipboard restore delay, snapshot size, and retry parameters stay in `config.toml`.
 
-If paste fails but text was copied, press `Ctrl + V` manually.
+If paste fails but text was copied, press `Ctrl + V` manually. If clipboard writing itself failed, open Home and use the **Temporary recovery text** card to retry copying or copy it manually.
 
 ## 7. LLM Polishing
 
@@ -137,8 +140,8 @@ Defaults:
 
 Tips:
 
-- Short messages often do not need polishing.
-- Documentation, meeting notes, and requirement drafts benefit more from polishing.
+- Short messages often do not need polishing. With default DDC smoothing enabled, raising `min_chars` to `30–40` avoids waiting on LLM polishing for short `20–40` character sentences when faster response matters more.
+- Documentation, meeting notes, and requirement drafts benefit more from polishing. Once polishing begins, pressing an enabled trigger again skips it immediately and outputs the original final transcript.
 - If polishing is slow, first confirm the automatic adapter test after auto-save has finished, then check Advanced compatibility settings → Thinking adapter is on Auto or a compatible off/low tier and rerun the test manually if needed, raise `min_chars`, or choose a faster model. Raising timeout can reduce failures, but it does not make the model faster.
 - If the text contains code paths, filenames, highlighted UI items, or English identifiers, keep default screenshot reference enabled so multimodal models can see the active screen and selection alongside hotwords, and still verify the final text manually.
 
@@ -217,7 +220,7 @@ The page separates data into three groups:
 
 - Base local files: the config file and local logs. The config file can contain API keys and basic settings, but recent context text is kept out of `config.toml`. Logs and diagnostic reports are redacted by default and should not contain transcripts, hotwords, prompts, or raw keys.
 - Local clearable data: recent context, automatic hotword history, and usage stats. Recent context and automatic hotword history contain voice-input text history and are off by default. Usage stats contain non-content metrics such as character count, duration, and speed. Recent context is sent to the selected ASR service after local recent context is enabled; it reaches the AI service only after a separate AI opt-in.
-- Runtime and third-party service data: ASR audio, screen screenshots/OCR, LLM polishing text, and temporary clipboard snapshots. These are normally not written to disk, but ASR audio, OCR context, compressed screenshots (depending on AI mode), optional recent context, and LLM polishing text can be sent with the current request depending on enabled features.
+- Runtime and third-party service data: ASR audio, screen screenshots/OCR, LLM polishing text, temporary clipboard snapshots, and the in-memory **Temporary recovery text** fallback on clipboard write failure. These are not written to disk, logs, or stats; ASR audio, OCR context, compressed screenshots (depending on AI mode), optional recent context, and LLM polishing text are sent with the current request only when the corresponding feature is enabled.
 
 Clear actions remove VoxType local files only. They do not mean third-party ASR/LLM providers have deleted data they already received; retention depends on the provider configured by the user.
 

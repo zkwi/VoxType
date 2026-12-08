@@ -29,6 +29,7 @@ const HOTKEY_ID: i32 = 1;
 const HOTKEY_TEST_ID: i32 = 991;
 const WM_RECONCILE_HOOKS: u32 = WM_APP + 1;
 static GLOBAL_HOTKEY_THREAD_ID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+static GLOBAL_HOTKEY_RESTART_LOCK: Mutex<()> = Mutex::new(());
 static HOOK_MANAGER: Mutex<HookManagerState> = Mutex::new(HookManagerState::new());
 static HOOK_TRIGGER_TX: OnceLock<Sender<&'static str>> = OnceLock::new();
 static TOGGLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -233,17 +234,26 @@ fn start_global_hotkey_thread_with_ready(
 }
 
 pub fn restart_global_hotkey_thread(app: AppHandle) -> Result<(), String> {
+    let _restart_guard = GLOBAL_HOTKEY_RESTART_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     post_quit(&GLOBAL_HOTKEY_THREAD_ID);
+    if !wait_for_thread_to_stop(&GLOBAL_HOTKEY_THREAD_ID, Duration::from_millis(800)) {
+        app_log::warn("等待旧全局热键线程退出超时，继续尝试重新注册。");
+    }
     let (ready_tx, ready_rx) = mpsc::channel();
-    thread::spawn(move || {
-        if !wait_for_thread_to_stop(&GLOBAL_HOTKEY_THREAD_ID, Duration::from_millis(800)) {
-            app_log::warn("等待旧全局热键线程退出超时，继续尝试重新注册。");
-        }
-        start_global_hotkey_thread_with_ready(app, Some(ready_tx));
-    });
+    start_global_hotkey_thread_with_ready(app, Some(ready_tx));
     ready_rx
         .recv_timeout(Duration::from_millis(1200))
         .map_err(|_| "等待快捷键重新注册超时，请稍后再试或重启应用。".to_string())?
+}
+
+fn warm_thread_message_queue() {
+    let mut msg = MSG::default();
+    // 先触发 Win32 消息队列创建，再发布 thread_id，避免 PostThreadMessageW 命中未初始化队列导致 WM_QUIT 丢失。
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
 }
 
 fn register_hotkey_modifiers(modifiers: HOT_KEY_MODIFIERS) -> HOT_KEY_MODIFIERS {
@@ -308,6 +318,7 @@ fn run_global_hotkey_loop(
     app: AppHandle,
     mut ready: Option<Sender<Result<(), String>>>,
 ) -> Result<(), String> {
+    warm_thread_message_queue();
     let _thread_id = ThreadIdGuard::new(&GLOBAL_HOTKEY_THREAD_ID);
     let loaded = match config::load_config() {
         Ok(loaded) => loaded,
@@ -542,10 +553,7 @@ fn unhook_all(keyboard_hook: &mut Option<HHOOK>, mouse_hook: &mut Option<HHOOK>)
 
 fn run_input_hook_loop() -> Result<(), String> {
     let mut msg = MSG::default();
-    // 先触发 Win32 消息队列创建，再发布 thread_id，避免 PostThreadMessageW 命中未初始化队列。
-    unsafe {
-        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-    }
+    warm_thread_message_queue();
     let tid = unsafe { GetCurrentThreadId() };
     let initial_desired = {
         let mut state = HOOK_MANAGER
@@ -1043,5 +1051,36 @@ mod tests {
         assert_eq!(mgr.disable_runtime(), Some(4242));
         assert!(!mgr.runtime_enabled);
         assert_eq!(mgr.desired, none);
+    }
+
+    #[test]
+    fn warmed_thread_message_queue_receives_early_wm_quit_before_get_message() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMessageW, PostThreadMessageW, MSG, WM_QUIT,
+        };
+
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (posted_tx, posted_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            super::warm_thread_message_queue();
+            tid_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            // 模拟在进入 GetMessageW 之前（如读取 config.toml 期间）就已经收到 WM_QUIT。
+            posted_rx.recv().unwrap();
+            let mut msg = MSG::default();
+            let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            result.0 == 0
+        });
+
+        let tid = tid_rx.recv().unwrap();
+        let posted = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        assert!(posted.is_ok(), "warmed queue must accept early WM_QUIT");
+        posted_tx.send(()).unwrap();
+
+        assert!(
+            handle.join().unwrap(),
+            "GetMessageW must immediately observe the queued WM_QUIT"
+        );
     }
 }

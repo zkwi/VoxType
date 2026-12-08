@@ -106,7 +106,14 @@ export function registerNativeEventController(
 }
 
 export function disposeNativeEventController(unlisteners: NativeUnlistener[]) {
-  void Promise.all(unlisteners).then((disposers) => {
-    for (const dispose of disposers) dispose();
+  return Promise.allSettled(unlisteners).then((results) => {
+    for (const result of results) {
+      if (result.status !== "fulfilled") continue;
+      try {
+        result.value();
+      } catch {
+        // 卸载阶段忽略单条释放异常，保证其余监听器完成清理。
+      }
+    }
   });
 }

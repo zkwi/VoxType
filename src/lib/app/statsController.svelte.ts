@@ -34,8 +34,17 @@ export function createStatsController(options: StatsControllerOptions) {
   function weeklyActivityText() {
     return options.t("weeklyActivity", {
       sessions: formatNumber(snapshot.recent_7d.session_count, options.getLanguage()),
-      duration: formatMinutes(snapshot.recent_7d.total_seconds, options.getLanguage()),
+      duration: formatMinutes(snapshot.recent_7d.total_seconds, options.getLanguage(), options.t),
     });
+  }
+
+  function hasData() {
+    return (
+      snapshot.total.session_count > 0 ||
+      snapshot.recent_7d.session_count > 0 ||
+      snapshot.recent_7d.total_chars > 0 ||
+      snapshot.by_day.some((item) => item.stats.session_count > 0 || item.stats.total_chars > 0)
+    );
   }
 
   function historySummaryCards(): HistorySummaryCard[] {
@@ -52,6 +61,7 @@ export function createStatsController(options: StatsControllerOptions) {
     weeklySavedHours,
     usageTipText,
     weeklyActivityText,
+    hasData,
     historySummaryCards,
     recentSevenDayDisplayRows,
   };

@@ -1,5 +1,5 @@
 use crate::config::{UiConfig, MIN_UI_HEIGHT};
-use crate::session::SessionController;
+use crate::session::{SessionController, StartingOverlayAction};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -82,14 +82,49 @@ pub fn create_overlay_window(app: &AppHandle) -> Result<(), String> {
 }
 
 pub fn show_message(app: &AppHandle, ui: &UiConfig, text: impl Into<String>) {
-    show_with_payload(app, ui, plain_payload(text.into()));
+    show_with_payload(app, ui, Some(plain_payload(text.into())));
 }
 
 pub fn show_status(app: &AppHandle, ui: &UiConfig, code: &str, fallback_text: &str) {
-    show_with_payload(app, ui, status_payload(code, fallback_text));
+    show_with_payload(app, ui, Some(status_payload(code, fallback_text)));
 }
 
-fn show_with_payload(app: &AppHandle, ui: &UiConfig, payload: OverlayText) {
+/// 录音起步时单次派发到主线程显示悬浮窗，避免在开麦前同步阻塞多次跨线程 Win32 往返。
+///
+/// 在派发主线程前先同步把内存载荷重置为 `starting`（无 Win32 往返，仅内存锁），确保无论主线程闭包
+/// 落在 `Starting`、`Recording` 写载荷前还是 `Recording` 写载荷后，都不会回显上一轮会话的残留字幕或错误。
+/// 同时通过 generation 与阶段守卫保证若开麦先完成并写入了 `recording`/实时字幕，不会被回退覆盖成 `starting`；
+/// 若会话已失败或过期则直接跳过。
+pub(crate) fn show_starting_for_generation(
+    app: &AppHandle,
+    session: &SessionController,
+    generation: u64,
+    ui: &UiConfig,
+) {
+    prepare_starting_overlay_payload();
+    let app_owned = app.clone();
+    let session = session.clone();
+    let ui = ui.clone();
+    let _ = app.run_on_main_thread(move || match session.starting_overlay_action(generation) {
+        StartingOverlayAction::Skip => {}
+        StartingOverlayAction::ShowStarting => {
+            show_with_payload(
+                &app_owned,
+                &ui,
+                Some(status_payload("starting", STARTING_TEXT)),
+            );
+        }
+        StartingOverlayAction::ShowPreserveCurrentPayload => {
+            show_with_payload(&app_owned, &ui, None);
+        }
+    });
+}
+
+fn prepare_starting_overlay_payload() {
+    set_current_text(status_payload("starting", STARTING_TEXT));
+}
+
+fn show_with_payload(app: &AppHandle, ui: &UiConfig, payload: Option<OverlayText>) {
     if let Err(err) = create_overlay_window(app) {
         crate::app_log::warn(err);
         return;
@@ -122,7 +157,12 @@ fn show_with_payload(app: &AppHandle, ui: &UiConfig, payload: OverlayText) {
     // 先置位再推送：字幕页收到下面的事件会立刻回查一次，必须已经能看到"正在显示"。
     OVERLAY_VISIBLE.store(true, Ordering::Release);
     update_config(app, ui);
-    update_payload(app, payload);
+    match payload {
+        Some(payload) => update_payload(app, payload),
+        None => {
+            let _ = app.emit_to(OVERLAY_LABEL, "overlay-text", current_payload());
+        }
+    }
     if let Err(err) = window.set_focusable(false) {
         crate::app_log::warn(format!("显示前设置悬浮字幕窗不可聚焦失败: {}", err));
     }
@@ -132,7 +172,6 @@ fn show_with_payload(app: &AppHandle, ui: &UiConfig, payload: OverlayText) {
         crate::app_log::warn(format!("显示悬浮字幕窗失败: {}", err));
     } else {
         let _ = app.emit_to(OVERLAY_LABEL, "overlay-visibility", true);
-        let _ = window.set_focusable(false);
         refresh_visible_window(&window);
         crate::app_log::info("悬浮字幕窗已显示");
     }
@@ -414,8 +453,9 @@ fn set_current_config(ui: &UiConfig) {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_overlay_physical_bounds, effective_overlay_height, status_payload,
-        OverlayTextSnapshot,
+        compute_overlay_physical_bounds, current_payload, effective_overlay_height, plain_payload,
+        prepare_starting_overlay_payload, set_current_text, status_payload, OverlayTextSnapshot,
+        RECORDING_TEXT, STARTING_TEXT,
     };
     use tauri::{PhysicalPosition, PhysicalSize};
 
@@ -483,5 +523,24 @@ mod tests {
             compute_overlay_physical_bounds(100, 50, 300, 120, f64::NAN, 400, 80, 100);
         assert_eq!(size, PhysicalSize::new(400, 80));
         assert_eq!(pos, PhysicalPosition::new(100, 50));
+    }
+
+    #[test]
+    fn starting_overlay_payload_reset_clears_previous_session_text_before_main_thread_runs() {
+        // 模拟上一轮会话残留的正文载荷（overlay::hide 不会清空 OVERLAY_TEXT）。
+        set_current_text(plain_payload("上一轮残留字幕".to_string()));
+        assert_eq!(current_payload().text, "上一轮残留字幕");
+
+        // 起步派发主线程前同步重置内存载荷，防止 ShowPreserveCurrentPayload 闪现上一轮残留正文。
+        prepare_starting_overlay_payload();
+        let after_prepare = current_payload();
+        assert_eq!(after_prepare.status_code.as_deref(), Some("starting"));
+        assert_eq!(after_prepare.text, STARTING_TEXT);
+
+        // 随后若开麦完成更新为 recording，当前内存载荷应保持为 recording。
+        set_current_text(status_payload("recording", RECORDING_TEXT));
+        let after_recording = current_payload();
+        assert_eq!(after_recording.status_code.as_deref(), Some("recording"));
+        assert_eq!(after_recording.text, RECORDING_TEXT);
     }
 }

@@ -35,6 +35,7 @@
     onScrollToSettingsPanel: (id: string) => void;
     generatingAutoHotwords: boolean;
     clearingAutoHotwordHistory: boolean;
+    refreshingAutoHotwordStatus: boolean;
     autoHotwordError: string;
     showAutoHotwordDetails: boolean;
     hasLlmApiConfig: boolean;
@@ -42,22 +43,23 @@
     acceptedAutoHotwordCount: number;
     selectedAutoHotwordCount: number;
     autoHotwordStatusText: string;
+    formatNumber: (value: number) => string;
     fieldError: (field: string) => string;
     candidateConfidenceLabel: (confidence: number) => string;
     onUpdateHotwords: (value: string) => void;
     onTidyHotwords: () => void;
-    onClearHotwords: () => void;
+    onClearHotwords: () => void | Promise<void>;
     onUpdatePromptContext: (value: string) => void;
     onOptionEnabledNotice: (key: "enable_recent_context", enabled: boolean) => void;
     onRestoreDefaultPrompt: () => void;
     onPreviewFinalPrompt: () => void;
     onOpenLlmApiSettings: () => void;
     onGenerateAutoHotwords: () => void;
-    onClearAutoHotwordHistory: () => void;
-    onRefreshAutoHotwordStatus: () => void;
+    onClearAutoHotwordHistory: () => void | Promise<void>;
+    onRefreshAutoHotwordStatus: (showFeedback?: boolean) => void | Promise<void>;
     onUpdateAcceptedAutoHotwords: (value: string) => void;
     onTidyAcceptedAutoHotwords: () => void;
-    onClearAcceptedAutoHotwords: () => void;
+    onClearAcceptedAutoHotwords: () => void | Promise<void>;
     onApplySelectedAutoHotwords: () => void;
   };
 
@@ -73,6 +75,7 @@
     onScrollToSettingsPanel,
     generatingAutoHotwords,
     clearingAutoHotwordHistory,
+    refreshingAutoHotwordStatus,
     autoHotwordError,
     showAutoHotwordDetails,
     hasLlmApiConfig,
@@ -80,6 +83,7 @@
     acceptedAutoHotwordCount,
     selectedAutoHotwordCount,
     autoHotwordStatusText,
+    formatNumber,
     fieldError,
     candidateConfidenceLabel,
     onUpdateHotwords,
@@ -136,9 +140,9 @@
     hotwordsDraft = config.context.hotwords.join("\n");
   }
 
-  function handleClearHotwords() {
+  async function handleClearHotwords() {
     const previous = config.context.hotwords;
-    onClearHotwords();
+    await onClearHotwords();
     if (config.context.hotwords !== previous) {
       hotwordsDraft = config.context.hotwords.join("\n");
     }
@@ -154,9 +158,9 @@
     acceptedAutoHotwordsDraft = config.auto_hotwords.accepted_hotwords.join("\n");
   }
 
-  function handleClearAcceptedAutoHotwords() {
+  async function handleClearAcceptedAutoHotwords() {
     const previous = config.auto_hotwords.accepted_hotwords;
-    onClearAcceptedAutoHotwords();
+    await onClearAcceptedAutoHotwords();
     if (config.auto_hotwords.accepted_hotwords !== previous) {
       acceptedAutoHotwordsDraft = config.auto_hotwords.accepted_hotwords.join("\n");
     }
@@ -213,11 +217,11 @@
           <SettingTags tags={[t("tagSentToService")]} />
         </div>
         <div class="settings-inline-actions">
-          <button class="test-button" type="button" onclick={handleTidyHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
-          <button class="test-button" type="button" onclick={handleClearHotwords}><Trash2 size={16} />{t("clearHotwords")}</button>
+          <button class="test-button" type="button" disabled={hotwordCount === 0} onclick={handleTidyHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
+          <button class="test-button" type="button" disabled={hotwordCount === 0} onclick={handleClearHotwords}><Trash2 size={16} />{t("clearHotwords")}</button>
         </div>
       </div>
-      <p class="field-hint">{t("customHotwordCount", { count: String(hotwordCount) })}</p>
+      <p class="field-hint">{t(hotwordCount === 1 ? "customHotwordCountOne" : "customHotwordCount", { count: formatNumber(hotwordCount) })}</p>
       <label><span>{t("customHotwords")}</span><textarea value={hotwordsDraft} oninput={(event) => handleHotwordsInput(event.currentTarget.value)}></textarea></label>
       <p class="field-hint">{t("hotwordsPrivacyHint")}</p>
     </div>
@@ -254,12 +258,12 @@
         <div class="auto-hotword-list-editor">
           <div class="auto-hotword-list-head">
             <div>
-              <strong>{t("autoHotwordsAcceptedTitle", { count: String(acceptedAutoHotwordCount) })}</strong>
+              <strong>{t("autoHotwordsAcceptedTitle", { count: formatNumber(acceptedAutoHotwordCount) })}</strong>
               <span>{t("autoHotwordsAcceptedDescription")}</span>
             </div>
             <div class="settings-inline-actions">
-              <button class="test-button" type="button" onclick={handleTidyAcceptedAutoHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
-              <button class="test-button" type="button" onclick={handleClearAcceptedAutoHotwords}><Trash2 size={16} />{t("autoHotwordsAcceptedClear")}</button>
+              <button class="test-button" type="button" disabled={acceptedAutoHotwordCount === 0} onclick={handleTidyAcceptedAutoHotwords}><Sparkles size={16} />{t("tidyHotwords")}</button>
+              <button class="test-button" type="button" disabled={acceptedAutoHotwordCount === 0} onclick={handleClearAcceptedAutoHotwords}><Trash2 size={16} />{t("autoHotwordsAcceptedClear")}</button>
             </div>
           </div>
           <label>
@@ -271,7 +275,14 @@
         <div class="auto-hotword-status">
           <Info size={16} />
           <span>{autoHotwordStatusText}</span>
-          <button class="link-button" type="button" onclick={onRefreshAutoHotwordStatus}>{t("refreshStatus")}</button>
+          <button
+            class="link-button"
+            type="button"
+            disabled={refreshingAutoHotwordStatus}
+            onclick={() => onRefreshAutoHotwordStatus(true)}
+          >
+            {refreshingAutoHotwordStatus ? t("refreshingStatus") : t("refreshStatus")}
+          </button>
         </div>
         {#if autoHotwordError}
           <p class="field-error">{autoHotwordError}</p>
@@ -279,9 +290,9 @@
         {#if autoHotwordCandidates.length > 0}
           <div class="auto-hotword-candidates">
             <div class="candidate-list-head">
-              <strong>{t("autoHotwordsCandidatesTitle", { count: String(autoHotwordCandidates.length) })}</strong>
+              <strong>{t("autoHotwordsCandidatesTitle", { count: formatNumber(autoHotwordCandidates.length) })}</strong>
               <button class="test-button" type="button" onclick={handleApplySelectedAutoHotwords}>
-                <Check size={16} />{t("autoHotwordsApplySelected", { count: String(selectedAutoHotwordCount) })}
+                <Check size={16} />{t("autoHotwordsApplySelected", { count: formatNumber(selectedAutoHotwordCount) })}
               </button>
             </div>
             {#each autoHotwordCandidates as candidate}
@@ -289,7 +300,7 @@
                 <input type="checkbox" bind:checked={candidate.selected} />
                 <span class="candidate-copy">
                   <strong>{candidate.word}</strong>
-                  <small>{candidate.category || t("autoHotwordsUnknownCategory")} · {candidateConfidenceLabel(candidate.confidence)} · {t("autoHotwordsSourceCount", { count: String(candidate.source_count) })}</small>
+                  <small>{candidate.category || t("autoHotwordsUnknownCategory")} · {candidateConfidenceLabel(candidate.confidence)} · {t(candidate.source_count === 1 ? "autoHotwordsSourceCountOne" : "autoHotwordsSourceCount", { count: formatNumber(candidate.source_count) })}</small>
                   <span>{candidate.reason}</span>
                 </span>
               </label>
@@ -388,14 +399,14 @@
             typeof screenContextTestResult.screenshot_bytes === "number"
             ? t("screenContextTestMetaWithScreenshot", {
                 size: `${screenContextTestResult.screenshot_width}×${screenContextTestResult.screenshot_height}`,
-                kb: String(Math.max(1, Math.round(screenContextTestResult.screenshot_bytes / 1024))),
-                chars: String(screenContextTestResult.text_chars),
-                ms: String(screenContextTestResult.elapsed_ms),
+                kb: formatNumber(Math.max(1, Math.round(screenContextTestResult.screenshot_bytes / 1024))),
+                chars: formatNumber(screenContextTestResult.text_chars),
+                ms: formatNumber(screenContextTestResult.elapsed_ms),
                 lang: screenContextTestResult.selected_language ?? "-",
               })
             : t("screenContextTestMeta", {
-                chars: String(screenContextTestResult.text_chars),
-                ms: String(screenContextTestResult.elapsed_ms),
+                chars: formatNumber(screenContextTestResult.text_chars),
+                ms: formatNumber(screenContextTestResult.elapsed_ms),
                 lang: screenContextTestResult.selected_language ?? "-",
               })
           : ""}

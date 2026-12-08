@@ -6,6 +6,7 @@
   import AppShell from "$lib/components/app/AppShell.svelte";
   import ActionNotice from "$lib/components/common/ActionNotice.svelte";
   import CloseToTrayDialog from "$lib/components/common/CloseToTrayDialog.svelte";
+  import ConfirmDialog from "$lib/components/common/ConfirmDialog.svelte";
   import PromptPreviewDialog from "$lib/components/common/PromptPreviewDialog.svelte";
   import SaveFailureDialog from "$lib/components/common/SaveFailureDialog.svelte";
   import OverlayWindow from "$lib/components/overlay/OverlayWindow.svelte";
@@ -73,6 +74,7 @@
     body={app.closePromptBody}
     gotItLabel={app.closePromptGotItLabel}
     dontShowAgainLabel={app.closePromptDontShowAgainLabel}
+    emphasizeDontShowAgain={app.closePromptEmphasizeDontShowAgain}
     exitLabel={app.closePromptExitLabel}
     cancelLabel={app.closePromptCancelLabel}
     onConfirm={app.confirmClosePrompt}
@@ -92,6 +94,17 @@
     onRetry={app.retrySaveAndContinue}
     onDiscard={app.discardAndContinue}
     onCancel={app.cancelSaveFailurePrompt}
+  />
+  <ConfirmDialog
+    visible={app.confirmDialogVisible}
+    requestId={app.confirmDialogRequestId}
+    title={app.confirmDialogTitle}
+    body={app.confirmDialogBody}
+    confirmLabel={app.confirmDialogConfirmLabel}
+    cancelLabel={app.confirmDialogCancelLabel}
+    tone={app.confirmDialogTone}
+    onConfirm={app.confirmActionDialog}
+    onCancel={app.cancelActionDialog}
   />
   <PromptPreviewDialog
     visible={app.promptPreviewVisible}

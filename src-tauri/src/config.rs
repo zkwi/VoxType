@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
+static RECENT_CONTEXT_FILE_LOCK: Mutex<()> = Mutex::new(());
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_AUTO_HOTWORD_MAX_HISTORY_CHARS: usize = 5_000;
 const LEGACY_RESULT_TYPE_DEFAULT: &str = "single";
@@ -830,6 +837,9 @@ pub fn remember_recent_context(text: &str) -> Result<(), String> {
         return Ok(());
     }
     let path = PathBuf::from(&loaded.path);
+    let _lock = RECENT_CONTEXT_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut entries = load_recent_context_entries(
         &path,
         loaded.data.context.recent_context.clone(),
@@ -838,7 +848,7 @@ pub fn remember_recent_context(text: &str) -> Result<(), String> {
     entries.retain(|item| item.text != cleaned);
     entries.insert(0, TextContext { text: cleaned });
     entries.truncate(loaded.data.context.recent_context_rounds);
-    write_recent_context_entries(&path, &entries)
+    write_recent_context_entries_unlocked(&path, &entries)
 }
 
 pub fn clear_recent_context() -> Result<(), String> {
@@ -859,14 +869,76 @@ pub fn recent_context_count() -> usize {
     load_recent_context_entries(&path, Vec::new(), usize::MAX).len()
 }
 
+pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    const RENAME_BACKOFF_MS: &[u64] = &[10, 20, 40];
+    let mut last_err = None;
+    for attempt in 0..=RENAME_BACKOFF_MS.len() {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let is_transient = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32));
+                last_err = Some(err);
+                if !is_transient {
+                    break;
+                }
+                if let Some(&delay_ms) = RENAME_BACKOFF_MS.get(attempt) {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
 fn write_config_file(path: &Path, config: &AppConfig) -> Result<(), String> {
     let mut clean_config = config.clone();
     clean_config.context.recent_context.clear();
     let text = toml::to_string_pretty(&clean_config).map_err(error::context("序列化配置失败"))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(error::context("创建配置目录失败"))?;
-    }
-    std::fs::write(path, text).map_err(error::context("写入配置失败"))
+    let _lock = CONFIG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    write_file_atomically(path, text.as_bytes()).map_err(error::context("写入配置失败"))
 }
 
 fn contains_legacy_recent_context(text: &str) -> bool {
@@ -941,19 +1013,30 @@ fn load_recent_context_entries(
 }
 
 fn write_recent_context_entries(config_path: &Path, entries: &[TextContext]) -> Result<(), String> {
+    let _lock = RECENT_CONTEXT_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    write_recent_context_entries_unlocked(config_path, entries)
+}
+
+fn write_recent_context_entries_unlocked(
+    config_path: &Path,
+    entries: &[TextContext],
+) -> Result<(), String> {
     let path = recent_context_path(config_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(error::context("创建最近上下文目录失败"))?;
-    }
-    let mut file = std::fs::File::create(&path).map_err(error::context("写入最近上下文失败"))?;
+    let mut payload = String::new();
     for item in entries {
         let line = serde_json::to_string(item).map_err(error::context("序列化最近上下文失败"))?;
-        writeln!(file, "{}", line).map_err(error::context("写入最近上下文失败"))?;
+        payload.push_str(&line);
+        payload.push('\n');
     }
-    Ok(())
+    write_file_atomically(&path, payload.as_bytes()).map_err(error::context("写入最近上下文失败"))
 }
 
 fn remove_recent_context_file(path: &Path) -> Result<(), String> {
+    let _lock = RECENT_CONTEXT_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if path.exists() {
         std::fs::remove_file(path).map_err(error::context("清除最近上下文失败"))?;
     }
@@ -1972,5 +2055,84 @@ llm_mode = "ocr"
         assert!(errors
             .iter()
             .any(|error| error.field == "screen_context.llm_mode"));
+    }
+
+    #[test]
+    fn write_file_atomically_replaces_existing_file_and_cleans_up_temp_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "voxtype_atomic_write_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.toml");
+
+        super::write_file_atomically(&target, b"first = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first = 1\n");
+
+        // 覆盖已有文件应成功且不残留 .tmp 文件。
+        super::write_file_atomically(&target, b"second = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second = 2\n");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain");
+
+        // 目标是目录时替换失败，必须清理刚创建的临时文件。
+        let blocking_dir = dir.join("blocked_target");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        assert!(super::write_file_atomically(&blocking_dir, b"fail").is_err());
+        let leftovers_after_err: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers_after_err.is_empty(),
+            "temp file must be removed when atomic rename fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_config_writes_always_leave_valid_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "voxtype_concurrent_config_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..10usize {
+                    let cfg = AppConfig {
+                        hotkey: format!("Ctrl+Shift+F{}", (idx + round) % 12 + 1),
+                        ..AppConfig::default()
+                    };
+                    super::write_config_file(&path, &cfg).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: AppConfig = toml::from_str(&text).expect("final config must be valid TOML");
+        assert!(parsed.hotkey.starts_with("Ctrl+Shift+F"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

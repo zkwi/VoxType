@@ -134,4 +134,152 @@ describe("session result preview", () => {
       warningCode: "LLM_POLISH_TOO_LONG",
     }));
   });
+
+  it("transitions phase to failed and clears recording when applyAsrFinalText receives an error", () => {
+    const setRecording = vi.fn();
+    const setPhase = vi.fn();
+    const setErrorCode = vi.fn();
+    const notify = vi.fn();
+
+    const session = createSessionController({
+      t: (key) => key,
+      safeInvoke: async () => null,
+      notify,
+      requireAsrAuthGate: () => false,
+      userErrorMessage: (code) => `localized:${code}`,
+      shouldOpenSettingsForError: () => false,
+      scrollToSettingsPanel: vi.fn(),
+      settingsPanelForError: () => "",
+      isConfigError: () => false,
+      sessionPhaseMessage: (phase) => phase,
+      scheduleSucceededIdleHint: vi.fn(),
+      getPhase: () => "waiting_final_result",
+      setRecording,
+      setPhase,
+      setErrorCode,
+      setLastOutcome: vi.fn(),
+      setLastAudioQualityDiagnostic: vi.fn(),
+      setAudioLevel: vi.fn(),
+      setStatusMessage: vi.fn(),
+      clearSensitivePreviews: vi.fn(),
+    });
+
+    session.applyAsrFinalText({
+      generation: 17,
+      text: "",
+      error: "Connection timed out",
+      error_code: "ASR_CONNECT_TIMEOUT",
+      warning: null,
+      warning_code: null,
+    });
+
+    expect(setRecording).toHaveBeenCalledWith(false);
+    expect(setPhase).toHaveBeenCalledWith("failed");
+    expect(setErrorCode).toHaveBeenCalledWith("ASR_CONNECT_TIMEOUT");
+    expect(notify).toHaveBeenCalledWith("localized:ASR_CONNECT_TIMEOUT", "error");
+  });
+
+  it("tracks recovery_text on clipboard write failure and clears it on next recording or success", () => {
+    const setRecoveryText = vi.fn<(value: string | null) => void>();
+
+    const session = createSessionController({
+      t: (key) => key,
+      safeInvoke: async () => null,
+      notify: vi.fn(),
+      requireAsrAuthGate: () => false,
+      userErrorMessage: (code) => `localized:${code}`,
+      shouldOpenSettingsForError: () => false,
+      scrollToSettingsPanel: vi.fn(),
+      settingsPanelForError: () => "",
+      isConfigError: () => false,
+      sessionPhaseMessage: (phase) => phase,
+      scheduleSucceededIdleHint: vi.fn(),
+      getPhase: () => "failed",
+      setRecording: vi.fn(),
+      setPhase: vi.fn(),
+      setErrorCode: vi.fn(),
+      setLastOutcome: vi.fn(),
+      setRecoveryText,
+      setLastAudioQualityDiagnostic: vi.fn(),
+      setAudioLevel: vi.fn(),
+      setStatusMessage: vi.fn(),
+      clearSensitivePreviews: vi.fn(),
+    });
+
+    session.applyAsrFinalText({
+      generation: 20,
+      text: "",
+      error: "Access is denied",
+      error_code: "CLIPBOARD_WRITE_FAILED",
+      warning: null,
+      warning_code: null,
+      recovery_text: "60 秒语音口述的恢复文本",
+    });
+    expect(setRecoveryText).toHaveBeenLastCalledWith("60 秒语音口述的恢复文本");
+
+    // Next recording clears recovery text.
+    session.applyState({ recording: true, phase: "starting", message: "", error_code: null });
+    expect(setRecoveryText).toHaveBeenLastCalledWith(null);
+
+    // Hydrating a failed session state also restores recovery text.
+    session.applyState({
+      recording: false,
+      phase: "failed",
+      message: "Access is denied",
+      error_code: "CLIPBOARD_WRITE_FAILED",
+      recovery_text: "二次恢复文本",
+    });
+    expect(setRecoveryText).toHaveBeenLastCalledWith("二次恢复文本");
+
+    // Successful output clears recovery text.
+    session.applyAsrFinalText({
+      generation: 21,
+      text: "正常输出文本",
+      error: null,
+      error_code: null,
+      warning: null,
+      warning_code: null,
+    });
+    expect(setRecoveryText).toHaveBeenLastCalledWith(null);
+
+    // Rust omits recovery_text (undefined) when None: applyState must still clear stale recovery text.
+    session.applyState({
+      recording: false,
+      phase: "failed",
+      message: "Access is denied",
+      error_code: "CLIPBOARD_WRITE_FAILED",
+      recovery_text: "待清理的恢复文本",
+    });
+    expect(setRecoveryText).toHaveBeenLastCalledWith("待清理的恢复文本");
+
+    session.applyState({
+      recording: false,
+      phase: "idle",
+      message: "",
+      error_code: null,
+    });
+    expect(setRecoveryText).toHaveBeenLastCalledWith(null);
+
+    // A new non-output error without recovery_text also clears any previous recovery text.
+    session.applyAsrFinalText({
+      generation: 22,
+      text: "",
+      error: "Access is denied",
+      error_code: "CLIPBOARD_WRITE_FAILED",
+      warning: null,
+      warning_code: null,
+      recovery_text: "旧恢复文本",
+    });
+    expect(setRecoveryText).toHaveBeenLastCalledWith("旧恢复文本");
+
+    session.applyAsrFinalText({
+      generation: 23,
+      text: "",
+      error: "empty transcript",
+      error_code: "EMPTY_TRANSCRIPT",
+      warning: null,
+      warning_code: null,
+    });
+    expect(setRecoveryText).toHaveBeenLastCalledWith(null);
+  });
 });

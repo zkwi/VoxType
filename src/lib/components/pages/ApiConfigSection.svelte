@@ -8,7 +8,7 @@
     type SetupStatusWarning,
   } from "$lib/components/overview/SetupStatusCard.svelte";
   import type { CopyKey } from "$lib/i18n";
-  import type { AppConfig } from "$lib/types/app";
+  import type { AppConfig, LlmTestStatusTone } from "$lib/types/app";
   import type { LlmTestSummary } from "$lib/utils/llmTestHistory";
   import { matchingPolishPreset, polishPresets } from "$lib/utils/polishPresets";
   import {
@@ -19,7 +19,7 @@
     DOUBAO_AUTH_MODE_APP_ACCESS,
     DOUBAO_SEED_ASR_2_RESOURCE_ID,
   } from "$lib/utils/asrProvider";
-  import { Activity, ExternalLink, ShieldCheck } from "lucide-svelte";
+  import { Activity, AlertCircle, CheckCircle2, ExternalLink, ShieldCheck } from "lucide-svelte";
 
   type Translate = (key: CopyKey, values?: Record<string, string>) => string;
   const concurrentResourceId = "volc.seedasr.sauc.concurrent";
@@ -83,6 +83,7 @@
   type Props = {
     config: AppConfig;
     t: Translate;
+    requestedPanel: { id: string } | null;
     configExists: boolean;
     setupChecking: boolean;
     setupStatusReady: boolean;
@@ -96,6 +97,7 @@
     hasLlmApiConfig: boolean;
     llmApiStatusText: string;
     llmTestStatusText: string;
+    llmTestStatusTone?: LlmTestStatusTone;
     llmTestSummary: LlmTestSummary;
     fieldError: (field: string) => string;
     setupRequiredMessage: () => string;
@@ -116,6 +118,7 @@
   let {
     config = $bindable<AppConfig>(),
     t,
+    requestedPanel,
     configExists,
     setupChecking,
     setupStatusReady,
@@ -129,6 +132,7 @@
     hasLlmApiConfig,
     llmApiStatusText,
     llmTestStatusText,
+    llmTestStatusTone = "idle",
     llmTestSummary,
     fieldError,
     setupRequiredMessage,
@@ -149,6 +153,10 @@
   let showAsrAdvanced = $state(false);
   let showLlmAdvanced = $state(false);
   let activePolishPreset = $derived(matchingPolishPreset(config.llm_post_edit));
+
+  $effect(() => {
+    if (requestedPanel?.id === "settings-asr-language") showAsrAdvanced = true;
+  });
 
   function applyPolishPreset(preset: (typeof polishPresets)[number]) {
     config.llm_post_edit.system_prompt = preset.system_prompt;
@@ -223,7 +231,9 @@
     warnings={setupWarnings}
     texts={{
       title: t("setupHealthTitle"),
-      pendingTitle: t("setupHealthPendingTitle", { count: String(setupWarningCount) }),
+      pendingTitle: t(setupWarningCount === 1 ? "setupHealthPendingTitleOne" : "setupHealthPendingTitle", {
+        count: formatNumber(setupWarningCount),
+      }),
       pendingDescription: t("setupHealthPendingDescription"),
       checkingTitle: t("setupHealthCheckingTitle"),
       checkingDescription: t("setupHealthCheckingDescription"),
@@ -232,7 +242,7 @@
       refresh: t("refreshSetup"),
       showDetails: t("setupShowDetails"),
       hideDetails: t("setupHideDetails"),
-      warningSummary: (count: number) => t("setupWarningSummary", { count: String(count) }),
+      warningSummary: (count: number) => t("setupWarningSummary", { count: formatNumber(count) }),
       actionText: setupActionText,
     }}
     onAction={onSetupAction}
@@ -271,7 +281,12 @@
       <div class="form-grid">
         <label class:field-invalid={Boolean(fieldError("asr.provider"))}>
           <span>{t("asrProviderSelect")}</span>
-          <select bind:value={config.asr.provider} onchange={onAsrAuthChange}>
+          <select
+            data-config-field="asr.provider"
+            aria-invalid={Boolean(fieldError("asr.provider"))}
+            bind:value={config.asr.provider}
+            onchange={onAsrAuthChange}
+          >
             <option value={ASR_PROVIDER_DOUBAO}>{t("asrProviderDoubao")}</option>
             <option value={ASR_PROVIDER_ALIYUN_FUN}>{t("asrProviderAliyun")}</option>
           </select>
@@ -301,7 +316,12 @@
         {:else}
           <label class:field-invalid={Boolean(fieldError("auth.mode"))}>
             <span>{t("doubaoAuthMode")}</span>
-            <select value={config.auth.mode} onchange={updateDoubaoAuthMode}>
+            <select
+              data-config-field="auth.mode"
+              aria-invalid={Boolean(fieldError("auth.mode"))}
+              value={config.auth.mode}
+              onchange={updateDoubaoAuthMode}
+            >
               <option value={DOUBAO_AUTH_MODE_API_KEY}>{t("doubaoAuthModeApiKey")}</option>
               <option value={DOUBAO_AUTH_MODE_APP_ACCESS}>{t("doubaoAuthModeAppAccess")}</option>
               <option value={DOUBAO_AUTH_MODE_AGENT_PLAN}>{t("doubaoAuthModeAgentPlan")}</option>
@@ -547,7 +567,12 @@
                 <strong>{t("llmTestHistoryTitle")}</strong>
                 <small>
                   {llmTestSummary.sampleCount > 0
-                    ? t("llmTestHistoryDescription", { count: String(llmTestSummary.sampleCount) })
+                    ? t(
+                        llmTestSummary.sampleCount === 1
+                          ? "llmTestHistoryDescriptionOne"
+                          : "llmTestHistoryDescription",
+                        { count: formatNumber(llmTestSummary.sampleCount) },
+                      )
                     : t("llmTestHistoryEmpty")}
                 </small>
               </div>
@@ -607,8 +632,20 @@
             <ShieldCheck size={16} />{testingLlm ? t("testingLlmConnection") : t("testLlmConnection")}
           </button>
           {#if llmTestStatusText}
-            <div class:testing={testingLlm} class="llm-test-status" aria-live="polite">
-              <ShieldCheck size={16} />
+            <div
+              class:testing={testingLlm || llmTestStatusTone === "testing"}
+              class:success={!testingLlm && llmTestStatusTone === "success"}
+              class:error={!testingLlm && llmTestStatusTone === "error"}
+              class="llm-test-status"
+              aria-live="polite"
+            >
+              {#if !testingLlm && llmTestStatusTone === "success"}
+                <CheckCircle2 size={16} />
+              {:else if !testingLlm && llmTestStatusTone === "error"}
+                <AlertCircle size={16} />
+              {:else}
+                <ShieldCheck size={16} />
+              {/if}
               <span>{llmTestStatusText}</span>
             </div>
           {/if}
@@ -747,6 +784,18 @@
     color: #174ea6;
     background: #f1f6ff;
     border-color: #bfd6ff;
+  }
+
+  .llm-test-status.success {
+    color: #0f5132;
+    background: #f0fdf4;
+    border-color: #bbf7d0;
+  }
+
+  .llm-test-status.error {
+    color: #991b1b;
+    background: #fef2f2;
+    border-color: #fecaca;
   }
 
   .llm-test-status span {

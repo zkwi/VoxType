@@ -18,8 +18,37 @@ pub(super) fn upsert_definite_segment(
         return changed;
     }
 
+    if let Some(existing) = segments
+        .iter_mut()
+        .find(|item| time_ranges_highly_overlap(item, &segment))
+    {
+        let changed = existing.text != segment.text;
+        *existing = segment;
+        return changed;
+    }
+
     segments.push(segment);
     true
+}
+
+/// 判断两个 definite 分句时间区间是否高度重叠（IoU >= 80%），用于防止二遍修正微调时间戳导致复读。
+fn time_ranges_highly_overlap(
+    existing: &asr::DefiniteSegment,
+    incoming: &asr::DefiniteSegment,
+) -> bool {
+    if existing.end_time <= existing.start_time || incoming.end_time <= incoming.start_time {
+        return false;
+    }
+    let overlap_start = existing.start_time.max(incoming.start_time);
+    let overlap_end = existing.end_time.min(incoming.end_time);
+    if overlap_end <= overlap_start {
+        return false;
+    }
+    let union_start = existing.start_time.min(incoming.start_time);
+    let union_end = existing.end_time.max(incoming.end_time);
+    let overlap = (i128::from(overlap_end) - i128::from(overlap_start)) as u128;
+    let union = (i128::from(union_end) - i128::from(union_start)) as u128;
+    union > 0 && overlap.saturating_mul(100) >= union.saturating_mul(80)
 }
 
 pub(super) fn should_finish_final_packet_settle(elapsed: Option<Duration>) -> bool {
@@ -334,6 +363,70 @@ mod tests {
 
         let text = select_final_output_text(&segments, Some(""), "", false).unwrap();
         assert_eq!(text, "最终修正结果");
+    }
+
+    #[test]
+    fn final_output_replaces_highly_overlapping_definite_segment_instead_of_duplicating() {
+        let mut segments = vec![DefiniteSegment {
+            text: "今天天气不错。".to_string(),
+            start_time: 0,
+            end_time: 1000,
+        }];
+
+        // 二遍分句时间戳微移（IoU = 950 / 1050 = 90.5% >= 80%），应覆盖而不是重复追加。
+        assert!(upsert_definite_segment(
+            &mut segments,
+            DefiniteSegment {
+                text: "今天天气非常好。".to_string(),
+                start_time: 50,
+                end_time: 1050,
+            },
+        ));
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].start_time, 50);
+        assert_eq!(segments[0].end_time, 1050);
+
+        let text = select_final_output_text(&segments, Some(""), "", true).unwrap();
+        assert_eq!(text, "今天天气非常好");
+    }
+
+    #[test]
+    fn final_output_keeps_adjacent_or_low_overlap_definite_segments_separate() {
+        let mut segments = vec![DefiniteSegment {
+            text: "第一句，".to_string(),
+            start_time: 0,
+            end_time: 1000,
+        }];
+
+        // 边界轻微重叠（IoU = 100 / 1900 = 5.3% < 80%），应作为下一句保留。
+        assert!(upsert_definite_segment(
+            &mut segments,
+            DefiniteSegment {
+                text: "第二句。".to_string(),
+                start_time: 900,
+                end_time: 1900,
+            },
+        ));
+        assert_eq!(segments.len(), 2);
+
+        // 短片段落在大片段内部（IoU = 300 / 1000 = 30% < 80%），不得误替换整句。
+        let mut long_segments = vec![DefiniteSegment {
+            text: "完整长句内容".to_string(),
+            start_time: 0,
+            end_time: 1000,
+        }];
+        assert!(upsert_definite_segment(
+            &mut long_segments,
+            DefiniteSegment {
+                text: "片段".to_string(),
+                start_time: 0,
+                end_time: 300,
+            },
+        ));
+        assert_eq!(long_segments.len(), 2);
+
+        let text = select_final_output_text(&segments, Some(""), "", true).unwrap();
+        assert_eq!(text, "第一句，第二句");
     }
 
     #[test]

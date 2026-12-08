@@ -33,6 +33,25 @@ const outputWarningKeys: Record<string, CopyKey | undefined> = {
   CLIPBOARD_RESTORE_FAILED: "clipboardRestoreFailedWarning",
 };
 
+const overlayProgressStatusCodes = new Set(["starting", "recording", "post_editing"]);
+
+export function isOverlayErrorStatusCode(statusCode: string | null | undefined): boolean {
+  if (!statusCode) return false;
+  if (overlayProgressStatusCodes.has(statusCode)) return false;
+  return (
+    statusCode in overlayStatusKeys ||
+    statusCode.startsWith("MIC_") ||
+    statusCode.startsWith("ASR_") ||
+    statusCode.startsWith("CLIPBOARD_") ||
+    statusCode.startsWith("PASTE_") ||
+    statusCode.startsWith("CONFIG_") ||
+    statusCode.endsWith("_FAILED") ||
+    statusCode.endsWith("_TIMEOUT") ||
+    statusCode.endsWith("_MISSING") ||
+    statusCode.endsWith("_CLOSED")
+  );
+}
+
 export function overlayStatusText(
   statusCode: string | null | undefined,
   fallbackText: string,

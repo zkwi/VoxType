@@ -6,6 +6,7 @@
     body: string;
     gotItLabel: string;
     dontShowAgainLabel: string;
+    emphasizeDontShowAgain?: boolean;
     exitLabel: string;
     cancelLabel: string;
     onConfirm: () => void;
@@ -20,6 +21,7 @@
     body,
     gotItLabel,
     dontShowAgainLabel,
+    emphasizeDontShowAgain = false,
     exitLabel,
     cancelLabel,
     onConfirm,
@@ -45,8 +47,13 @@
         <p id="close-prompt-body">{body}</p>
       </div>
       <div class="close-prompt-actions">
-        <button type="button" class="primary" onclick={onConfirm}>{gotItLabel}</button>
-        <button type="button" onclick={onDontShowAgain}>{dontShowAgainLabel}</button>
+        {#if emphasizeDontShowAgain}
+          <button type="button" class="primary" onclick={onDontShowAgain}>{dontShowAgainLabel}</button>
+          <button type="button" onclick={onConfirm}>{gotItLabel}</button>
+        {:else}
+          <button type="button" class="primary" onclick={onConfirm}>{gotItLabel}</button>
+          <button type="button" onclick={onDontShowAgain}>{dontShowAgainLabel}</button>
+        {/if}
         <button type="button" class="danger" onclick={onExit}>{exitLabel}</button>
         <button type="button" onclick={onCancel}>{cancelLabel}</button>
       </div>
