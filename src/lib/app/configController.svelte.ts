@@ -166,9 +166,12 @@ export function createConfigController(options: ConfigControllerOptions) {
         return null;
       } finally {
         saving = false;
+      }
+    })().finally(() => {
+      if (inFlightSavePromise === savePromise) {
         inFlightSavePromise = null;
       }
-    })();
+    });
     inFlightSavePromise = savePromise;
     return savePromise;
   }

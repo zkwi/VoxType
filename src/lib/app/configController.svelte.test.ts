@@ -264,4 +264,19 @@ describe("config controller local pre-validation, localization, and flush", () =
     expect(harness.controller.lastSaveError).toBe("");
     harness.controller.dispose();
   });
+
+  it("clears inFlightSavePromise after synchronous validation exits so flushPendingSave does not hang", async () => {
+    const harness = makeControllerHarness("en");
+    (harness.config.llm_post_edit as { min_chars: unknown }).min_chars = null;
+
+    const failedSave = await harness.controller.persistConfig({ enforceAuth: false, focusErrors: false });
+    expect(failedSave).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    const flushed = await harness.controller.flushPendingSave();
+    expect(flushed).toBe(false);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(harness.validationErrors["llm_post_edit.min_chars"]).toBe("Enter a valid number between 0 and 10000.");
+    harness.controller.dispose();
+  });
 });
