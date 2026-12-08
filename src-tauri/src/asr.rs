@@ -210,7 +210,7 @@ pub fn build_context_payload(config: &AppConfig, screen_context: Option<&str>) -
     serde_json::to_string(&Value::Object(payload)).ok()
 }
 
-fn dedupe_screen_context_lines(text: &str) -> String {
+pub(crate) fn dedupe_screen_context_lines(text: &str) -> String {
     let mut seen = HashSet::new();
     let mut lines = Vec::new();
     for raw_line in text.lines() {

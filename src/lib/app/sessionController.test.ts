@@ -282,4 +282,155 @@ describe("session result preview", () => {
     });
     expect(setRecoveryText).toHaveBeenLastCalledWith(null);
   });
+
+  it("ignores stale out-of-order asr-final-text payloads from older generations", () => {
+    const setPhase = vi.fn();
+    const setLastOutcome = vi.fn<(outcome: LastSessionOutcome) => void>();
+    const notify = vi.fn();
+
+    const session = createSessionController({
+      t: (key) => key,
+      safeInvoke: async () => null,
+      notify,
+      requireAsrAuthGate: () => false,
+      userErrorMessage: (code) => `localized:${code}`,
+      shouldOpenSettingsForError: () => false,
+      scrollToSettingsPanel: vi.fn(),
+      settingsPanelForError: () => "",
+      isConfigError: () => false,
+      sessionPhaseMessage: (phase) => phase,
+      scheduleSucceededIdleHint: vi.fn(),
+      getPhase: () => "succeeded",
+      setRecording: vi.fn(),
+      setPhase,
+      setErrorCode: vi.fn(),
+      setLastOutcome,
+      setLastAudioQualityDiagnostic: vi.fn(),
+      setAudioLevel: vi.fn(),
+      setStatusMessage: vi.fn(),
+      clearSensitivePreviews: vi.fn(),
+    });
+
+    session.applyAsrFinalText({
+      generation: 30,
+      text: "新会话成功文本",
+      error: null,
+      error_code: null,
+      warning: null,
+      warning_code: null,
+    });
+    expect(setLastOutcome).toHaveBeenCalledTimes(1);
+
+    // Out-of-order stale error from an older generation must not overwrite newer state or notify.
+    session.applyAsrFinalText({
+      generation: 29,
+      text: "",
+      error: "stale failure",
+      error_code: "EMPTY_TRANSCRIPT",
+      warning: null,
+      warning_code: null,
+    });
+    // Duplicate delivery for an already-applied generation is also ignored.
+    session.applyAsrFinalText({
+      generation: 30,
+      text: "",
+      error: "duplicate failure",
+      error_code: "EMPTY_TRANSCRIPT",
+      warning: null,
+      warning_code: null,
+    });
+    expect(setPhase).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(setLastOutcome).toHaveBeenCalledTimes(1);
+  });
+
+  it("guards applyState and cross-checks asr-final-text against SessionState generation", () => {
+    const setRecording = vi.fn();
+    const setPhase = vi.fn();
+    const setLastOutcome = vi.fn<(outcome: LastSessionOutcome) => void>();
+    const notify = vi.fn();
+
+    const session = createSessionController({
+      t: (key) => key,
+      safeInvoke: async () => null,
+      notify,
+      requireAsrAuthGate: () => false,
+      userErrorMessage: (code) => `localized:${code}`,
+      shouldOpenSettingsForError: () => false,
+      scrollToSettingsPanel: vi.fn(),
+      settingsPanelForError: () => "",
+      isConfigError: () => false,
+      sessionPhaseMessage: (phase) => phase,
+      scheduleSucceededIdleHint: vi.fn(),
+      getPhase: () => "recording",
+      setRecording,
+      setPhase,
+      setErrorCode: vi.fn(),
+      setLastOutcome,
+      setLastAudioQualityDiagnostic: vi.fn(),
+      setAudioLevel: vi.fn(),
+      setStatusMessage: vi.fn(),
+      clearSensitivePreviews: vi.fn(),
+    });
+
+    // Generation 10 starts and advances phases within the same generation.
+    expect(
+      session.applyState({
+        generation: 10,
+        recording: true,
+        phase: "starting",
+        message: "Recording is starting.",
+        error_code: null,
+      }),
+    ).toBe(true);
+    expect(
+      session.applyState({
+        generation: 10,
+        recording: true,
+        phase: "recording",
+        message: "Recording started.",
+        error_code: null,
+      }),
+    ).toBe(true);
+    expect(setPhase).toHaveBeenLastCalledWith("recording");
+
+    // Stale SessionState from an older generation is rejected.
+    expect(
+      session.applyState({
+        generation: 9,
+        recording: false,
+        phase: "failed",
+        message: "old failure",
+        error_code: "EMPTY_TRANSCRIPT",
+      }),
+    ).toBe(false);
+    expect(setPhase).toHaveBeenLastCalledWith("recording");
+    expect(session.isStaleGeneration(9)).toBe(true);
+    expect(session.isStaleGeneration(10)).toBe(false);
+    expect(session.isStaleGeneration(undefined)).toBe(false);
+
+    // Out-of-order asr-final-text from generation 9 is rejected even though no final text was seen before.
+    session.applyAsrFinalText({
+      generation: 9,
+      text: "",
+      error: "stale interrupted failure",
+      error_code: "EMPTY_TRANSCRIPT",
+      warning: null,
+      warning_code: null,
+    });
+    expect(notify).not.toHaveBeenCalled();
+    expect(setPhase).toHaveBeenLastCalledWith("recording");
+
+    // Current generation 10 final text is still accepted.
+    session.applyAsrFinalText({
+      generation: 10,
+      text: "当前会话识别成功",
+      error: null,
+      error_code: null,
+      warning: null,
+      warning_code: null,
+    });
+    expect(setLastOutcome).toHaveBeenCalledTimes(1);
+    expect(setLastOutcome.mock.calls[0]?.[0]?.text).toBe("当前会话识别成功");
+  });
 });

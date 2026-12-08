@@ -191,4 +191,39 @@ describe("overlay controller layout caching and font guard", () => {
 
     controller.dispose();
   });
+
+  it("skips text layout work during idle polls when the overlay remains hidden", async () => {
+    vi.useFakeTimers();
+    try {
+      const dom = stubOverlayDom();
+      const config = structuredClone(fallbackConfig);
+      const safeInvoke = vi.fn(async (command: string) => {
+        if (command === "get_overlay_text") {
+          return { text: "上一轮隐藏时的旧字幕", visible: false };
+        }
+        return null;
+      });
+      const controller = createOverlayController({
+        getConfig: () => config,
+        updateUi: (ui) => {
+          config.ui = { ...config.ui, ...ui };
+        },
+        isOverlay: () => true,
+        isRecording: () => false,
+        getAudioLevel: () => 0,
+        safeInvoke: safeInvoke as never,
+        t: (key) => key,
+      });
+
+      controller.startPolling();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(safeInvoke).toHaveBeenCalledWith("get_overlay_text", undefined, true);
+      expect(controller.visible).toBe(false);
+      expect(dom.measureCalls).toBe(0);
+
+      controller.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -140,6 +140,7 @@
   );
 
   const outcomePreviewLimit = 500;
+  const copiedResetDelayMs = 2000;
   let lastOutcomeExpanded = $state(false);
   let lastOutcomeCopied = $state(false);
   let lastRawOutcomeCopied = $state(false);
@@ -149,6 +150,22 @@
   let recoveryCopied = $state(false);
   let copyingRecovery = $state(false);
   let trackedRecoveryText = $state<string | null>(null);
+  let lastOutcomeCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastRawOutcomeCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+  let recoveryCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  function clearOutcomeCopyTimers() {
+    if (lastOutcomeCopiedTimer !== undefined) clearTimeout(lastOutcomeCopiedTimer);
+    if (lastRawOutcomeCopiedTimer !== undefined) clearTimeout(lastRawOutcomeCopiedTimer);
+    lastOutcomeCopiedTimer = undefined;
+    lastRawOutcomeCopiedTimer = undefined;
+  }
+
+  function clearRecoveryCopyTimer() {
+    if (recoveryCopiedTimer !== undefined) clearTimeout(recoveryCopiedTimer);
+    recoveryCopiedTimer = undefined;
+  }
   let visibleAudioQualityDiagnostic = $derived(
     lastAudioQualityDiagnostic?.status === "low_activity" && lastSessionOutcome?.kind === "success"
       ? null
@@ -166,6 +183,7 @@
   $effect(() => {
     const createdAt = lastSessionOutcome?.createdAt ?? null;
     if (createdAt !== lastOutcomeCreatedAt) {
+      clearOutcomeCopyTimers();
       lastOutcomeCreatedAt = createdAt;
       lastOutcomeExpanded = false;
       lastOutcomeCopied = false;
@@ -176,11 +194,18 @@
 
   $effect(() => {
     if (recoveryText !== trackedRecoveryText) {
+      clearRecoveryCopyTimer();
       trackedRecoveryText = recoveryText;
       recoveryExpanded = false;
       recoveryCopied = false;
       copyingRecovery = false;
     }
+  });
+
+  $effect(() => () => {
+    disposed = true;
+    clearOutcomeCopyTimers();
+    clearRecoveryCopyTimer();
   });
 
   function actionLabel(action: UserErrorAction) {
@@ -211,12 +236,25 @@
     copyingLastOutcome = source;
     try {
       const copied = await onCopyLastOutcomeText(text);
-      if (copied && lastSessionOutcome?.createdAt === outcome.createdAt) {
-        if (source === "raw") lastRawOutcomeCopied = true;
-        else lastOutcomeCopied = true;
+      if (!disposed && copied && lastSessionOutcome?.createdAt === outcome.createdAt) {
+        if (source === "raw") {
+          lastRawOutcomeCopied = true;
+          if (lastRawOutcomeCopiedTimer !== undefined) clearTimeout(lastRawOutcomeCopiedTimer);
+          lastRawOutcomeCopiedTimer = setTimeout(() => {
+            lastRawOutcomeCopied = false;
+            lastRawOutcomeCopiedTimer = undefined;
+          }, copiedResetDelayMs);
+        } else {
+          lastOutcomeCopied = true;
+          if (lastOutcomeCopiedTimer !== undefined) clearTimeout(lastOutcomeCopiedTimer);
+          lastOutcomeCopiedTimer = setTimeout(() => {
+            lastOutcomeCopied = false;
+            lastOutcomeCopiedTimer = undefined;
+          }, copiedResetDelayMs);
+        }
       }
     } finally {
-      if (lastSessionOutcome?.createdAt === outcome.createdAt) copyingLastOutcome = null;
+      if (!disposed && lastSessionOutcome?.createdAt === outcome.createdAt) copyingLastOutcome = null;
     }
   }
 
@@ -226,11 +264,16 @@
     copyingRecovery = true;
     try {
       const copied = await onCopyRecoveryText();
-      if (copied && recoveryText === currentText) {
+      if (!disposed && copied && recoveryText === currentText) {
         recoveryCopied = true;
+        clearRecoveryCopyTimer();
+        recoveryCopiedTimer = setTimeout(() => {
+          recoveryCopied = false;
+          recoveryCopiedTimer = undefined;
+        }, copiedResetDelayMs);
       }
     } finally {
-      if (recoveryText === currentText) copyingRecovery = false;
+      if (!disposed && recoveryText === currentText) copyingRecovery = false;
     }
   }
 
@@ -277,7 +320,7 @@
     </div>
   {/if}
   {#if inputStatus === "error" && activeErrorDetail}
-    <div class="error-help-card">
+    <div class="error-help-card" role="alert">
       <strong>{activeErrorDetail.title}</strong>
       <p><span>{t("errorCauseLabel")}</span>{activeErrorDetail.cause}</p>
       <p><span>{t("errorActionLabel")}</span>{activeErrorDetail.action}</p>
@@ -298,7 +341,7 @@
   {/if}
   <div class:listening={recording || sessionBusy} class:error={inputStatus === "error"} class:locked={requiresAsrAuth} class="voice-hero">
     <div class="hero-main">
-      <button class:listening={recording || sessionBusy} class="mic-orb" aria-label={requiresAsrAuth ? t("authGateTitle") : recording ? t("clickStop") : t("clickStart")} onclick={onToggleRecording} disabled={sessionBusy || requiresAsrAuth}>
+      <button type="button" class:listening={recording || sessionBusy} class="mic-orb" aria-label={requiresAsrAuth ? t("authGateTitle") : recording ? t("clickStop") : t("clickStart")} onclick={onToggleRecording} disabled={sessionBusy || requiresAsrAuth}>
         <span class="mic-ring"><Mic size={uiCompact ? 34 : 42} strokeWidth={2.15} /></span>
       </button>
       <div class="voice-copy">

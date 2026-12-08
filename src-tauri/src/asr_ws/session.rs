@@ -305,8 +305,9 @@ pub(crate) async fn run_doubao_websocket_session(
                     final_changed,
                     definite_feedback_seen,
                 );
-                if parsed.is_last_package {
-                    final_packet_text = Some(final_packet_candidate);
+                if parsed.is_last_package
+                    && update_final_packet_text(&mut final_packet_text, final_packet_candidate)
+                {
                     final_packet_settle_started = Some(Instant::now());
                 }
                 if effective_feedback_seen {
@@ -334,6 +335,7 @@ pub(crate) async fn run_doubao_websocket_session(
             final_wait_started.map(|started| started.elapsed()),
             final_timeout,
         ) {
+            close_websocket_quietly(&mut websocket).await;
             return Err(ASR_FINAL_TIMEOUT_MESSAGE.to_string());
         }
         if should_finish_final_packet_settle(
@@ -353,6 +355,18 @@ pub(crate) async fn run_doubao_websocket_session(
         &display_text,
         remove_trailing_period,
     )
+}
+
+/// 记录豆包最终包文本：首次收到最终包（即使为空，保持空识别失败态）或后续收到非空修正时更新；
+/// 避免 settle 窗口内尾随的空 `is_last_package` 确认包覆盖此前已收到的非空最终文本，
+/// 返回是否发生了有效更新（未更新时不重置 settle 计时器）。
+fn update_final_packet_text(current: &mut Option<String>, incoming: String) -> bool {
+    if current.is_none() || !incoming.trim().is_empty() {
+        *current = Some(incoming);
+        true
+    } else {
+        false
+    }
 }
 
 fn has_changed_non_empty_text(next: &str, previous: &str) -> bool {
@@ -408,6 +422,7 @@ mod tests {
     use super::{
         abort_if_stale_generation, doubao_packet_has_effective_feedback,
         has_changed_non_empty_text, send_ws_message_with_timeout, summarize_service_error_payload,
+        update_final_packet_text,
     };
     use crate::session::SessionController;
     use futures_util::Sink;
@@ -550,5 +565,33 @@ mod tests {
             "none"
         );
         assert_eq!(summarize_service_error_payload(None), "none");
+    }
+
+    #[test]
+    fn final_packet_update_preserves_non_empty_text_against_trailing_empty_ack() {
+        let mut final_text = None;
+        assert!(update_final_packet_text(&mut final_text, String::new()));
+        assert_eq!(final_text.as_deref(), Some(""));
+
+        assert!(update_final_packet_text(
+            &mut final_text,
+            "最终识别文本".to_string()
+        ));
+        assert_eq!(final_text.as_deref(), Some("最终识别文本"));
+
+        // 尾随空/空白最终包不应覆盖已收到的非空最终文本，也不应重置 settle 计时器。
+        assert!(!update_final_packet_text(&mut final_text, String::new()));
+        assert!(!update_final_packet_text(
+            &mut final_text,
+            "   \t ".to_string()
+        ));
+        assert_eq!(final_text.as_deref(), Some("最终识别文本"));
+
+        // 后续更完整的非空最终包仍应更新并重置 settle 计时器。
+        assert!(update_final_packet_text(
+            &mut final_text,
+            "最终识别文本补全".to_string()
+        ));
+        assert_eq!(final_text.as_deref(), Some("最终识别文本补全"));
     }
 }

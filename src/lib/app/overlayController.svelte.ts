@@ -65,8 +65,11 @@ export function createOverlayController(options: OverlayControllerOptions) {
     const textAtRequest = textRevision;
     const result = await options.safeInvoke<OverlayText>("get_overlay_text", undefined, true);
     if (visibilityAtRequest !== visibilityRevision || !result) return visible;
-    if (textAtRequest === textRevision && result.text?.trim()) applyOverlayText(result);
-    if (result.visible !== visible) applyVisibility(result.visible === true);
+    const nextVisible = result.visible === true;
+    if (nextVisible !== visible) applyVisibility(nextVisible);
+    if (nextVisible && textAtRequest === textRevision && result.text?.trim()) {
+      applyOverlayText(result);
+    }
     if (visible) void refreshConfig();
     return visible;
   }

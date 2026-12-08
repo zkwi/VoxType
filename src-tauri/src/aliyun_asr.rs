@@ -324,7 +324,10 @@ pub(crate) async fn recognize_stream(
                             }
                         }
                     }
-                    ProviderSurfaceEvent::Finished => break,
+                    ProviderSurfaceEvent::Finished => {
+                        close_websocket_quietly(&mut websocket).await;
+                        break;
+                    }
                     ProviderSurfaceEvent::Failed(error) => {
                         app_log::warn(format!("阿里云 ASR 服务端返回 task-failed: {}", error));
                         close_websocket_quietly(&mut websocket).await;
@@ -344,6 +347,7 @@ pub(crate) async fn recognize_stream(
                 .map(|started| started.elapsed() >= final_timeout)
                 .unwrap_or(false)
         {
+            close_websocket_quietly(&mut websocket).await;
             return Err(ALIYUN_FINAL_TIMEOUT_MESSAGE.to_string());
         }
     }
@@ -463,12 +467,15 @@ fn build_context_payload(config: &AppConfig, screen_context: Option<&str>) -> Ve
     } else {
         Some(format!("Recognition terms:\n{}", hotwords.join("\n")))
     };
-    let screen_block = screen_context.and_then(non_empty).map(|text| {
-        format!(
-            "Screen OCR context. Use only to correct names, file names, code identifiers and UI terms:\n{}",
-            text
-        )
-    });
+    let screen_block = screen_context
+        .map(asr::dedupe_screen_context_lines)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            format!(
+                "Screen OCR context. Use only to correct names, file names, code identifiers and UI terms:\n{}",
+                text
+            )
+        });
 
     let mut blocks = Vec::new();
     if let Some(block) = hotword_block {
@@ -1127,5 +1134,16 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err, "ASR session expired.");
+    }
+
+    #[test]
+    fn aliyun_context_payload_dedupes_repeated_screen_ocr_lines() {
+        let config = AppConfig::default();
+        let ocr = "VoxType\n  VoxType  \n\nCargo.toml\nVoxType\nmain.rs";
+        let context = build_context_payload(&config, Some(ocr));
+        assert_eq!(context.len(), 1);
+        let text = context[0]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("VoxType\nCargo.toml\nmain.rs"));
+        assert_eq!(text.matches("VoxType").count(), 1);
     }
 }

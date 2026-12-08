@@ -347,14 +347,20 @@ pub(crate) async fn test_llm_config(config: AppConfig) -> Result<ConnectionTestR
 }
 
 #[tauri::command]
-pub(crate) fn test_screen_context(
+pub(crate) async fn test_screen_context(
     config: AppConfig,
 ) -> Result<screen_context::ScreenContextTestResult, String> {
+    let screen_config = config.screen_context;
     app_log::info(format!(
         "用户开始测试屏幕上下文: scope={}, llm_mode={}",
-        config.screen_context.capture_scope, config.screen_context.llm_mode
+        screen_config.capture_scope, screen_config.llm_mode
     ));
-    match screen_context::test_capture_on_worker(&config.screen_context) {
+    let capture_result = tauri::async_runtime::spawn_blocking(move || {
+        screen_context::test_capture_on_worker(&screen_config)
+    })
+    .await
+    .map_err(|err| format!("屏幕上下文测试任务异常: {}", err))?;
+    match capture_result {
         Ok(result) => {
             app_log::info(format!(
                 "屏幕上下文测试完成: chars={}, elapsed_ms={}, language={}, image={}x{}, screenshot_mime={:?}, screenshot_bytes={:?}, screenshot_size={}x{}",

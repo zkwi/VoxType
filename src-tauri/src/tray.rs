@@ -103,6 +103,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     builder
         .build(app)
         .map_err(|err| format!("创建托盘图标失败: {}", err))?;
+    set_applied_tray_language(Some(language));
     Ok(())
 }
 
@@ -112,61 +113,98 @@ pub fn set_language(app: &AppHandle, language: &str) -> Result<(), String> {
         *current = language;
     }
 
+    let _update_guard = tray_language_update_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let language = current_tray_language();
+
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        set_applied_tray_language(None);
         return Ok(());
     };
+    if !should_apply_tray_language(current_applied_tray_language(), language) {
+        return Ok(());
+    }
     let total_attempts = TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS.len() + 1;
     let mut menu_attempt = 0usize;
-    match retry_transient_tray_update(TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS, || {
-        menu_attempt += 1;
-        if menu_attempt > 1 {
-            app_log::info(format!(
-                "托盘菜单语言更新遇到临时系统错误，正在重试: attempt={}/{}",
-                menu_attempt, total_attempts
-            ));
-        }
-        let menu = build_tray_menu(app, tray_labels(language))?;
-        tray.set_menu(Some(menu))
-            .map_err(|err| format!("更新托盘菜单语言失败: {}", err))
-    }) {
+    match retry_transient_tray_update(
+        TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+        || current_tray_language() != language,
+        || {
+            menu_attempt += 1;
+            if menu_attempt > 1 {
+                app_log::info(format!(
+                    "托盘菜单语言更新遇到临时系统错误，正在重试: attempt={}/{}",
+                    menu_attempt, total_attempts
+                ));
+            }
+            let menu = build_tray_menu(app, tray_labels(language))?;
+            tray.set_menu(Some(menu))
+                .map_err(|err| format!("更新托盘菜单语言失败: {}", err))
+        },
+    ) {
         TrayRetryOutcome::Applied => {}
+        TrayRetryOutcome::Superseded => {
+            set_applied_tray_language(None);
+            return Ok(());
+        }
         TrayRetryOutcome::TransientExhausted(err) => {
+            set_applied_tray_language(None);
             app_log::warn(format!(
                 "托盘菜单语言更新在 {} 次退避重试后仍遇瞬态系统错误，已降级忽略（语言偏好已保存）: {}",
                 total_attempts, err
             ));
             return Ok(());
         }
-        TrayRetryOutcome::Permanent(err) => return Err(err),
+        TrayRetryOutcome::Permanent(err) => {
+            set_applied_tray_language(None);
+            return Err(err);
+        }
     }
 
     let mut tooltip_attempt = 0usize;
-    match retry_transient_tray_update(TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS, || {
-        tooltip_attempt += 1;
-        if tooltip_attempt > 1 {
-            app_log::info(format!(
-                "托盘提示语言更新遇到临时系统错误，正在重试: attempt={}/{}",
-                tooltip_attempt, total_attempts
-            ));
+    match retry_transient_tray_update(
+        TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+        || current_tray_language() != language,
+        || {
+            tooltip_attempt += 1;
+            if tooltip_attempt > 1 {
+                app_log::info(format!(
+                    "托盘提示语言更新遇到临时系统错误，正在重试: attempt={}/{}",
+                    tooltip_attempt, total_attempts
+                ));
+            }
+            tray.set_tooltip(Some(tray_tooltip(language, current_tray_active())))
+                .map_err(|err| format!("更新托盘提示语言失败: {}", err))
+        },
+    ) {
+        TrayRetryOutcome::Applied => {
+            set_applied_tray_language(Some(language));
+            Ok(())
         }
-        tray.set_tooltip(Some(tray_tooltip(language, current_tray_active())))
-            .map_err(|err| format!("更新托盘提示语言失败: {}", err))
-    }) {
-        TrayRetryOutcome::Applied => Ok(()),
+        TrayRetryOutcome::Superseded => {
+            set_applied_tray_language(None);
+            Ok(())
+        }
         TrayRetryOutcome::TransientExhausted(err) => {
+            set_applied_tray_language(None);
             app_log::warn(format!(
                 "托盘提示语言更新在 {} 次退避重试后仍遇瞬态系统错误，已降级忽略（语言偏好已保存）: {}",
                 total_attempts, err
             ));
             Ok(())
         }
-        TrayRetryOutcome::Permanent(err) => Err(err),
+        TrayRetryOutcome::Permanent(err) => {
+            set_applied_tray_language(None);
+            Err(err)
+        }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum TrayRetryOutcome {
     Applied,
+    Superseded,
     TransientExhausted(String),
     Permanent(String),
 }
@@ -179,25 +217,40 @@ fn is_transient_tray_error(error: &str) -> bool {
         || lowered.contains("unspecified error")
 }
 
-fn retry_transient_tray_update<F>(retry_delays_ms: &[u64], operation: F) -> TrayRetryOutcome
+fn retry_transient_tray_update<A, F>(
+    retry_delays_ms: &[u64],
+    should_abort: A,
+    operation: F,
+) -> TrayRetryOutcome
 where
+    A: Fn() -> bool,
     F: FnMut() -> Result<(), String>,
 {
-    retry_transient_tray_update_with_sleep(retry_delays_ms, std::thread::sleep, operation)
+    retry_transient_tray_update_with_sleep(
+        retry_delays_ms,
+        std::thread::sleep,
+        should_abort,
+        operation,
+    )
 }
 
-fn retry_transient_tray_update_with_sleep<F, S>(
+fn retry_transient_tray_update_with_sleep<S, A, F>(
     retry_delays_ms: &[u64],
     mut sleep: S,
+    should_abort: A,
     mut operation: F,
 ) -> TrayRetryOutcome
 where
-    F: FnMut() -> Result<(), String>,
     S: FnMut(Duration),
+    A: Fn() -> bool,
+    F: FnMut() -> Result<(), String>,
 {
     let attempts = retry_delays_ms.len() + 1;
     let mut last_error = String::new();
     for attempt in 0..attempts {
+        if should_abort() {
+            return TrayRetryOutcome::Superseded;
+        }
         match operation() {
             Ok(()) => return TrayRetryOutcome::Applied,
             Err(err) => {
@@ -205,6 +258,9 @@ where
                     return TrayRetryOutcome::Permanent(err);
                 }
                 last_error = err;
+                if should_abort() {
+                    return TrayRetryOutcome::Superseded;
+                }
                 if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
                     sleep(Duration::from_millis(delay_ms));
                 }
@@ -368,9 +424,36 @@ fn current_tray_active() -> bool {
     tray_active().lock().map(|active| *active).unwrap_or(false)
 }
 
+fn should_apply_tray_language(applied: Option<&'static str>, next: &'static str) -> bool {
+    applied != Some(next)
+}
+
+fn current_applied_tray_language() -> Option<&'static str> {
+    tray_applied_language()
+        .lock()
+        .ok()
+        .and_then(|language| *language)
+}
+
+fn set_applied_tray_language(language: Option<&'static str>) {
+    if let Ok(mut applied) = tray_applied_language().lock() {
+        *applied = language;
+    }
+}
+
 fn tray_language() -> &'static Mutex<&'static str> {
     static TRAY_LANGUAGE: OnceLock<Mutex<&'static str>> = OnceLock::new();
     TRAY_LANGUAGE.get_or_init(|| Mutex::new("zh-CN"))
+}
+
+fn tray_applied_language() -> &'static Mutex<Option<&'static str>> {
+    static TRAY_APPLIED_LANGUAGE: OnceLock<Mutex<Option<&'static str>>> = OnceLock::new();
+    TRAY_APPLIED_LANGUAGE.get_or_init(|| Mutex::new(None))
+}
+
+fn tray_language_update_lock() -> &'static Mutex<()> {
+    static TRAY_LANGUAGE_UPDATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TRAY_LANGUAGE_UPDATE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn tray_active() -> &'static Mutex<bool> {
@@ -605,9 +688,10 @@ fn paint_status_dot(rgba: &mut [u8]) {
 mod tests {
     use super::{
         active_tray_icon_rgba, is_transient_tray_error, remaining_tray_quiet_time,
-        retry_transient_tray_update_with_sleep, stop_timers_on_current_thread_windows,
-        transition_tray_active, tray_labels, tray_tooltip, TrayRetryOutcome, TRAY_ICON_SIZE,
-        TRAY_LIBRARY_TIMER_IDS, TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+        retry_transient_tray_update_with_sleep, should_apply_tray_language,
+        stop_timers_on_current_thread_windows, transition_tray_active, tray_labels, tray_tooltip,
+        TrayRetryOutcome, TRAY_ICON_SIZE, TRAY_LIBRARY_TIMER_IDS,
+        TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -807,6 +891,7 @@ mod tests {
         let recovered = retry_transient_tray_update_with_sleep(
             TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
             |delay| sleeps.push(delay),
+            || false,
             || {
                 attempts += 1;
                 if attempts < 5 {
@@ -833,6 +918,7 @@ mod tests {
         let failed = retry_transient_tray_update_with_sleep(
             TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
             |delay| non_transient_sleeps.push(delay),
+            || false,
             || {
                 non_transient_attempts += 1;
                 Err("permanent error".to_string())
@@ -850,6 +936,7 @@ mod tests {
         let exhausted = retry_transient_tray_update_with_sleep(
             TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
             |delay| exhausted_sleeps.push(delay),
+            || false,
             || {
                 exhausted_attempts += 1;
                 Err("Unspecified error (os error -2147467259)".to_string())
@@ -871,5 +958,31 @@ mod tests {
                 Duration::from_millis(800),
             ]
         );
+
+        let mut superseded_attempts = 0usize;
+        let mut superseded_sleeps = Vec::new();
+        let superseded_flag = std::sync::atomic::AtomicBool::new(false);
+        let superseded = retry_transient_tray_update_with_sleep(
+            TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+            |delay| superseded_sleeps.push(delay),
+            || superseded_flag.load(Ordering::Acquire),
+            || {
+                superseded_attempts += 1;
+                superseded_flag.store(true, Ordering::Release);
+                Err("Unspecified error (os error -2147467259)".to_string())
+            },
+        );
+        assert_eq!(superseded, TrayRetryOutcome::Superseded);
+        assert_eq!(superseded_attempts, 1);
+        assert!(superseded_sleeps.is_empty());
+    }
+
+    #[test]
+    fn tray_language_application_skips_already_applied_language() {
+        assert!(should_apply_tray_language(None, "zh-CN"));
+        assert!(!should_apply_tray_language(Some("zh-CN"), "zh-CN"));
+        assert!(should_apply_tray_language(Some("zh-CN"), "en"));
+        assert!(should_apply_tray_language(Some("en"), "zh-TW"));
+        assert!(!should_apply_tray_language(Some("en"), "en"));
     }
 }
