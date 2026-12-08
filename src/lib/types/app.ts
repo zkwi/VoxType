@@ -163,6 +163,7 @@ export type SessionPhase =
   | "failed";
 
 export type SessionState = {
+  generation?: number;
   recording: boolean;
   phase: SessionPhase;
   message: string;

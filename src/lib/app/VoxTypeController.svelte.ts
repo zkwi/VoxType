@@ -496,9 +496,14 @@ export function createVoxTypeController() {
       window.addEventListener("storage", syncOverlayLanguage);
       overlay.startPolling();
       if (hasTauriApi()) {
+        let overlaySessionGeneration = -1;
         unlisteners = registerNativeEventController({
           overlay: true,
           applySessionState: (state) => {
+            if (typeof state.generation === "number" && Number.isFinite(state.generation)) {
+              if (state.generation < overlaySessionGeneration) return;
+              overlaySessionGeneration = state.generation;
+            }
             recording = state.recording;
             sessionPhase = state.phase;
             if (!recording) audioLevel = 0;
@@ -518,6 +523,7 @@ export function createVoxTypeController() {
         applySessionState,
         applyAsrFinalText: session.applyAsrFinalText,
         applyOutputWarning: ({ generation, warning, warning_code }) => {
+          if (session.isStaleGeneration(generation)) return;
           const localizedWarning = outputWarningText(warning_code, warning, t);
           notifications.show(localizedWarning, "warning");
           if (lastSessionOutcome?.generation === generation && !lastSessionOutcome.warning) {
@@ -526,7 +532,9 @@ export function createVoxTypeController() {
         },
         applyStats: (payload) => {
           stats.apply(payload);
-          void autoHotwords.refreshStatus();
+          if (config.auto_hotwords.enabled) {
+            void autoHotwords.refreshStatus();
+          }
         },
         applyAudioLevel: (payload) => {
           // 主窗口在托盘里时没人看电平条，跳过更新，避免隐藏的窗口在录音期间持续重绘。
@@ -712,7 +720,7 @@ export function createVoxTypeController() {
   }
 
   function setLanguage(value: string) {
-    if (!isAppLanguage(value)) return;
+    if (!isAppLanguage(value) || value === language) return;
     language = value;
     syncDocumentLanguage(value);
     localStorage.setItem("voxtype-language", value);
@@ -969,11 +977,12 @@ export function createVoxTypeController() {
 
   function applySessionState(state: SessionState) {
     const nextPhase = state.phase ?? (state.recording ? "recording" : "idle");
-    if (nextPhase !== "succeeded" && succeededIdleTimer !== undefined) {
+    const timerBefore = succeededIdleTimer;
+    if (!session.applyState(state)) return;
+    if (nextPhase !== "succeeded" && timerBefore !== undefined && succeededIdleTimer === timerBefore) {
       window.clearTimeout(succeededIdleTimer);
       succeededIdleTimer = undefined;
     }
-    session.applyState(state);
   }
   function scheduleSucceededIdleHint() {
     if (succeededIdleTimer !== undefined) window.clearTimeout(succeededIdleTimer);

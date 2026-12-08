@@ -19,7 +19,8 @@
 ## 版本变更与发布审计
 
 - [更新日志](../CHANGELOG.md)
-- [当前源码版本 0.23.0 的剪贴板稳健性、ASR/润色防误触与前后端可靠性发布审计](audits/2026-12-08-release-0.23.0-audit.md)
+- [当前源码版本 0.23.1 的剪贴板快照预分配、音频/ASR 收尾与全链路 generation 隔离发布审计](audits/2026-12-08-release-0.23.1-audit.md)
+- [0.23.0 的剪贴板稳健性、ASR/润色防误触与前后端可靠性发布审计](audits/2026-12-08-release-0.23.0-audit.md)
 - [0.22.0 的识别延迟、4K 截图与交互细节发布审计](audits/2026-12-02-release-0.22.0-performance-polish-audit.md)
 - [0.21.0 的多模态截图润色发布审计](audits/2026-11-21-release-0.21.0-multimodal-screenshot-polish-audit.md)
 - [0.20.1 的依赖维护发布审计](audits/2026-11-17-release-0.20.1-dependency-maintenance-audit.md)

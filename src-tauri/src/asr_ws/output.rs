@@ -85,7 +85,9 @@ pub(super) fn record_successful_transcript_side_effects(
     );
     if let Err(err) = stats::append_event(text, duration) {
         app_log::warn(err);
-    } else if let Err(err) = app.emit("usage-stats-updated", stats::load_stats_snapshot()) {
+    } else if let Err(err) =
+        app.emit_to("main", "usage-stats-updated", stats::load_stats_snapshot())
+    {
         app_log::warn(format!("刷新统计事件发送失败: {}", err));
     }
 }
@@ -164,24 +166,26 @@ pub(super) fn handle_empty_transcript(
     {
         return;
     }
-    if session.is_current_generation(generation) {
+    if session.with_current_generation(generation, || {
         overlay::update_status(app, "empty", overlay::EMPTY_TRANSCRIPT_TEXT);
+        let _ = app.emit_to(
+            "main",
+            "asr-final-text",
+            AsrFinalText {
+                generation,
+                text: String::new(),
+                raw_text: None,
+                recovery_text: None,
+                error: Some(overlay::EMPTY_TRANSCRIPT_TEXT.to_string()),
+                error_code: Some("EMPTY_TRANSCRIPT".to_string()),
+                warning: None,
+                warning_code: None,
+            },
+        );
+    }) {
+        thread::sleep(ATTENTION_OVERLAY_HOLD);
+        overlay::run_for_generation(app, session, generation, overlay::hide);
     }
-    let _ = app.emit(
-        "asr-final-text",
-        AsrFinalText {
-            generation,
-            text: String::new(),
-            raw_text: None,
-            recovery_text: None,
-            error: Some(overlay::EMPTY_TRANSCRIPT_TEXT.to_string()),
-            error_code: Some("EMPTY_TRANSCRIPT".to_string()),
-            warning: None,
-            warning_code: None,
-        },
-    );
-    thread::sleep(ATTENTION_OVERLAY_HOLD);
-    overlay::run_for_generation(app, session, generation, overlay::hide);
 }
 
 fn overlay_error_payload<'a>(error_code: &'a str, error: &str) -> (&'a str, String) {
@@ -213,28 +217,30 @@ pub(super) fn emit_error_with_recovery(
 ) {
     app_log::warn(&error);
     let (status_code, message) = overlay_error_payload(error_code, &error);
-    if session.is_current_generation(generation) {
+    if session.with_current_generation(generation, || {
         if status_code.is_empty() {
             overlay::update_text(app, message);
         } else {
             overlay::update_status(app, status_code, &message);
         }
+        let _ = app.emit_to(
+            "main",
+            "asr-final-text",
+            AsrFinalText {
+                generation,
+                text: String::new(),
+                raw_text: None,
+                recovery_text: recovery_text.filter(|text| !text.trim().is_empty()),
+                error: Some(error),
+                error_code: Some(error_code.to_string()),
+                warning: None,
+                warning_code: None,
+            },
+        );
+    }) {
+        thread::sleep(ATTENTION_OVERLAY_HOLD);
+        overlay::run_for_generation(app, session, generation, overlay::hide);
     }
-    let _ = app.emit(
-        "asr-final-text",
-        AsrFinalText {
-            generation,
-            text: String::new(),
-            raw_text: None,
-            recovery_text: recovery_text.filter(|text| !text.trim().is_empty()),
-            error: Some(error),
-            error_code: Some(error_code.to_string()),
-            warning: None,
-            warning_code: None,
-        },
-    );
-    thread::sleep(ATTENTION_OVERLAY_HOLD);
-    overlay::run_for_generation(app, session, generation, overlay::hide);
 }
 
 #[cfg(test)]

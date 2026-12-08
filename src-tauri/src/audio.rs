@@ -540,10 +540,11 @@ struct SegmentedAudioBuffer {
 
 impl SegmentedAudioBuffer {
     fn new(tx: mpsc::Sender<Vec<u8>>, target_bytes: usize) -> Self {
+        let target_bytes = target_bytes.max(1);
         Self {
             tx,
-            pending: Vec::new(),
-            target_bytes: target_bytes.max(1),
+            pending: Vec::with_capacity(target_bytes.saturating_mul(2)),
+            target_bytes,
         }
     }
 
@@ -582,7 +583,7 @@ impl PcmSink {
         Self {
             normalizer: PcmNormalizer::new(source_rate, source_channels, ASR_OUTPUT_SAMPLE_RATE),
             buffer: SegmentedAudioBuffer::new(tx, target_chunk_bytes),
-            normalized: Vec::new(),
+            normalized: Vec::with_capacity(target_chunk_bytes),
             gain_factor: input_gain_factor(input_gain_db),
         }
     }
@@ -685,7 +686,11 @@ impl AudioQualityAccumulator {
     }
 
     pub fn observe(&mut self, level: f32) {
-        let level = level.clamp(0.0, 1.0);
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.sum_square += (level as f64) * (level as f64);
         self.peak = self.peak.max(level);
         if level >= AUDIO_QUALITY_ACTIVE_LEVEL {
@@ -794,6 +799,15 @@ fn rms_u8(data: &[u8]) -> f32 {
     (sum / data.len() as f32).sqrt().clamp(0.0, 1.0)
 }
 
+#[inline]
+fn sanitize_f32_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn rms_f32(data: &[f32]) -> f32 {
     if data.is_empty() {
         return 0.0;
@@ -801,7 +815,7 @@ fn rms_f32(data: &[f32]) -> f32 {
     let sum = data
         .iter()
         .map(|sample| {
-            let value = sample.clamp(-1.0, 1.0);
+            let value = sanitize_f32_sample(*sample);
             value * value
         })
         .sum::<f32>();
@@ -945,27 +959,44 @@ fn mix_centered_i32_iter(mut samples: impl Iterator<Item = i32>) -> i16 {
     }
 }
 
+#[inline]
 fn mix_f32_frame(frame: &[f32]) -> f32 {
-    if frame.is_empty() {
-        return 0.0;
-    }
-    let sum = frame
-        .iter()
-        .map(|sample| sample.clamp(-1.0, 1.0))
-        .sum::<f32>();
-    let average = sum / frame.len() as f32;
-    let mut strongest = frame[0].clamp(-1.0, 1.0);
-    for sample in &frame[1..] {
-        let sample = sample.clamp(-1.0, 1.0);
-        if sample.abs() > strongest.abs() {
-            strongest = sample;
+    match frame {
+        [] => 0.0,
+        [single] => sanitize_f32_sample(*single),
+        [left, right] => {
+            let left = sanitize_f32_sample(*left);
+            let right = sanitize_f32_sample(*right);
+            let average = (left + right) * 0.5;
+            let strongest = if right.abs() > left.abs() {
+                right
+            } else {
+                left
+            };
+            if average.abs() * 2.0 < strongest.abs() {
+                strongest
+            } else {
+                average
+            }
         }
-    }
-
-    if average.abs() * 2.0 < strongest.abs() {
-        strongest
-    } else {
-        average
+        _ => {
+            let first = sanitize_f32_sample(frame[0]);
+            let mut sum = first;
+            let mut strongest = first;
+            for &raw in &frame[1..] {
+                let sample = sanitize_f32_sample(raw);
+                sum += sample;
+                if sample.abs() > strongest.abs() {
+                    strongest = sample;
+                }
+            }
+            let average = sum / frame.len() as f32;
+            if average.abs() * 2.0 < strongest.abs() {
+                strongest
+            } else {
+                average
+            }
+        }
     }
 }
 
@@ -1472,5 +1503,42 @@ mod tests {
         pending.clear();
         u8_norm.push_u8(&[138, 148, 138, 118], &mut pending);
         assert_eq!(pcm_bytes_to_i16(&pending), vec![3840, 2560]);
+    }
+
+    #[test]
+    fn f32_mixer_and_rms_sanitize_non_finite_samples_and_match_stereo_downmix() {
+        assert_eq!(super::mix_f32_frame(&[]), 0.0);
+        assert_eq!(super::mix_f32_frame(&[0.5]), 0.5);
+        assert!((super::mix_f32_frame(&[0.2, 0.6]) - 0.4).abs() < 1e-6);
+        assert!((super::mix_f32_frame(&[0.6, -0.6]) - 0.6).abs() < 1e-6);
+        assert!((super::mix_f32_frame(&[0.05, -0.8]) - (-0.8)).abs() < 1e-6);
+        assert!((super::mix_f32_frame(&[0.2, 0.4, 0.6]) - 0.4).abs() < 1e-6);
+
+        // NaN / Infinity 样本不应污染混音或 RMS 计算，且与 0.0 样本等价。
+        assert_eq!(super::mix_f32_frame(&[f32::NAN]), 0.0);
+        assert!(
+            (super::mix_f32_frame(&[f32::INFINITY, 0.4]) - super::mix_f32_frame(&[0.0, 0.4])).abs()
+                < 1e-6
+        );
+        assert!((super::mix_f32_frame(&[f32::INFINITY, 0.4]) - 0.2).abs() < 1e-6);
+        assert_eq!(
+            super::mix_f32_frame(&[f32::NAN, -0.5, f32::NEG_INFINITY]),
+            -0.5
+        );
+        let rms = super::rms_f32(&[f32::NAN, 0.5, f32::INFINITY, -0.5]);
+        assert!(rms.is_finite());
+        assert!((rms - (0.5_f32 * 0.5 * 2.0 / 4.0).sqrt()).abs() < 1e-6);
+
+        // AudioQualityAccumulator::observe 同样不得被 NaN / Infinity 污染。
+        let mut quality = super::AudioQualityAccumulator::new();
+        for _ in 0..4 {
+            quality.observe(0.3);
+        }
+        quality.observe(f32::NAN);
+        quality.observe(f32::INFINITY);
+        let diagnostic = quality.finish();
+        assert!(diagnostic.rms_dbfs.is_finite());
+        assert!(diagnostic.peak_dbfs.is_finite());
+        assert_eq!(diagnostic.status, "ok");
     }
 }

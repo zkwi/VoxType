@@ -44,6 +44,17 @@ type SessionControllerOptions = {
 };
 
 export function createSessionController(options: SessionControllerOptions) {
+  let latestSessionGeneration = -1;
+  let lastFinalGeneration = -1;
+
+  function isStaleGeneration(generation?: number) {
+    return (
+      typeof generation === "number" &&
+      Number.isFinite(generation) &&
+      generation < latestSessionGeneration
+    );
+  }
+
   function isBusy(phase = options.getPhase()) {
     return isBlockingSessionPhase(phase);
   }
@@ -60,7 +71,11 @@ export function createSessionController(options: SessionControllerOptions) {
     if (result) applyState(result);
   }
 
-  function applyState(state: SessionState) {
+  function applyState(state: SessionState): boolean {
+    if (typeof state.generation === "number" && Number.isFinite(state.generation)) {
+      if (state.generation < latestSessionGeneration) return false;
+      latestSessionGeneration = state.generation;
+    }
     const phase = state.phase ?? (state.recording ? "recording" : "idle");
     options.setRecording(state.recording);
     options.setPhase(phase);
@@ -82,12 +97,12 @@ export function createSessionController(options: SessionControllerOptions) {
       if (options.shouldOpenSettingsForError(state.message, state.error_code)) {
         options.scrollToSettingsPanel(options.settingsPanelForError(state.message, state.error_code));
       }
-      return;
+      return true;
     }
     if (options.isConfigError(state.message, state.error_code)) {
       options.setStatusMessage(options.userErrorMessage(state.error_code, state.message));
       options.scrollToSettingsPanel(options.settingsPanelForError(state.message, state.error_code));
-      return;
+      return true;
     }
     options.setStatusMessage(
       state.phase === "failed" && state.message
@@ -95,9 +110,19 @@ export function createSessionController(options: SessionControllerOptions) {
         : options.sessionPhaseMessage(phase),
     );
     if (phase === "succeeded") options.scheduleSucceededIdleHint();
+    return true;
   }
 
   function applyAsrFinalText(payload: AsrFinalText) {
+    if (typeof payload.generation === "number" && Number.isFinite(payload.generation)) {
+      if (payload.generation < latestSessionGeneration || payload.generation <= lastFinalGeneration) {
+        return;
+      }
+      lastFinalGeneration = payload.generation;
+      if (payload.generation > latestSessionGeneration) {
+        latestSessionGeneration = payload.generation;
+      }
+    }
     if (payload.error) {
       options.setRecording(false);
       options.setPhase("failed");
@@ -146,6 +171,7 @@ export function createSessionController(options: SessionControllerOptions) {
 
   return {
     isBusy,
+    isStaleGeneration,
     toggleRecordingFromUi,
     applyState,
     applyAsrFinalText,

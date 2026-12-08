@@ -606,12 +606,28 @@ fn write_clipboard_snapshot_with_retry(
     snapshot: &ClipboardSnapshot,
     typing: &TypingConfig,
 ) -> Result<Option<u32>, String> {
-    with_clipboard_retry(typing, || write_clipboard_snapshot(snapshot))
+    // 在进入重试循环前仅校验并预分配一次全部 HGLOBAL 内存：
+    // 1. 空快照或空格式立刻报错，不再徒劳等待重试；
+    // 2. OpenClipboard 遇占锁重试时直接复用已拷贝好的 HGLOBAL，避免多 MB 反复分配拷贝。
+    let mut prepared = Some(prepare_clipboard_snapshot_memories(snapshot)?);
+    with_clipboard_retry_mut(typing, || {
+        if prepared.is_none() {
+            prepared = Some(prepare_clipboard_snapshot_memories(snapshot)?);
+        }
+        write_prepared_clipboard_snapshot(&mut prepared)
+    })
 }
 
 fn with_clipboard_retry<T>(
     typing: &TypingConfig,
     operation: impl Fn() -> Result<T, String>,
+) -> Result<T, String> {
+    with_clipboard_retry_mut(typing, operation)
+}
+
+fn with_clipboard_retry_mut<T>(
+    typing: &TypingConfig,
+    mut operation: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let attempts = typing.clipboard_open_retry_count.max(1);
     let interval = Duration::from_millis(typing.clipboard_open_retry_interval_ms);
@@ -936,18 +952,49 @@ fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
-fn write_clipboard_snapshot(snapshot: &ClipboardSnapshot) -> Result<Option<u32>, String> {
+fn prepare_clipboard_snapshot_memories(
+    snapshot: &ClipboardSnapshot,
+) -> Result<Vec<(u32, OwnedGlobalMemory)>, String> {
     if snapshot.formats.is_empty() {
         return Err("没有可恢复的剪贴板格式".to_string());
     }
-    unsafe {
-        let _clipboard = ClipboardGuard::open()?;
-        EmptyClipboard().map_err(|err| format!("清空剪贴板失败: {}", err))?;
-        for item in &snapshot.formats {
-            set_clipboard_memory(item.format, &item.bytes)?;
+    let mut prepared = Vec::with_capacity(snapshot.formats.len());
+    for item in &snapshot.formats {
+        if item.bytes.is_empty() {
+            return Err("剪贴板格式内容为空，无法恢复".to_string());
         }
-        Ok(current_clipboard_sequence_number())
+        let memory = OwnedGlobalMemory::alloc(item.bytes.len())?;
+        unsafe {
+            let locked = LockedMemory::<u8>::lock(memory.handle())?;
+            std::ptr::copy_nonoverlapping(
+                item.bytes.as_ptr(),
+                locked.as_mut_ptr(),
+                item.bytes.len(),
+            );
+        }
+        prepared.push((item.format, memory));
     }
+    Ok(prepared)
+}
+
+fn write_prepared_clipboard_snapshot(
+    prepared: &mut Option<Vec<(u32, OwnedGlobalMemory)>>,
+) -> Result<Option<u32>, String> {
+    // OpenClipboard / EmptyClipboard 失败时不消耗 prepared，重试可直接复用预分配好的 HGLOBAL；
+    // 必须在持有 ClipboardGuard 期间读取最终序列号，避免 CloseClipboard 后被其他程序并发改写污染快照缓存。
+    let _clipboard = ClipboardGuard::open()?;
+    unsafe {
+        EmptyClipboard().map_err(|err| format!("清空剪贴板失败: {}", err))?;
+        let entries = prepared
+            .take()
+            .ok_or_else(|| "剪贴板快照缓冲未就绪".to_string())?;
+        for (format, memory) in entries {
+            SetClipboardData(format, Some(memory.clipboard_handle()))
+                .map_err(|err| format!("恢复剪贴板格式失败: {}", err))?;
+            memory.transfer_to_clipboard();
+        }
+    }
+    Ok(current_clipboard_sequence_number())
 }
 
 fn write_clipboard_text_verified(text: &str) -> Result<ClipboardWriteReceipt, String> {
@@ -984,24 +1031,6 @@ fn clipboard_write_readback_verdict(
             app_log::warn(format!("剪贴板写入后读回失败: {}", err));
             Ok(false)
         }
-    }
-}
-
-fn set_clipboard_memory(format: u32, bytes: &[u8]) -> Result<(), String> {
-    if bytes.is_empty() {
-        return Err("剪贴板格式内容为空，无法恢复".to_string());
-    }
-    unsafe {
-        let memory = OwnedGlobalMemory::alloc(bytes.len())?;
-        {
-            let locked = LockedMemory::<u8>::lock(memory.handle())?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.as_mut_ptr(), bytes.len());
-        }
-
-        SetClipboardData(format, Some(memory.clipboard_handle()))
-            .map_err(|err| format!("恢复剪贴板格式失败: {}", err))?;
-        memory.transfer_to_clipboard();
-        Ok(())
     }
 }
 
@@ -1046,8 +1075,8 @@ mod tests {
         clipboard_write_readback_verdict, effective_clipboard_restore_delay_ms,
         evaluate_restore_after_sequence_change, is_known_non_memory_clipboard_format,
         is_quiet_output_warning_code, is_resynthesized_after_restore, output_text,
-        read_clipboard_backup_with_retry, read_clipboard_text, remaining_paste_delay,
-        sanitize_window_class_name, should_restore_clipboard_snapshot,
+        prepare_clipboard_snapshot_memories, read_clipboard_backup_with_retry, read_clipboard_text,
+        remaining_paste_delay, sanitize_window_class_name, should_restore_clipboard_snapshot,
         should_skip_pre_paste_readback, snapshot_time_budget_exceeded,
         write_clipboard_snapshot_with_retry, write_clipboard_text_verified, ClipboardBackup,
         ClipboardFormatBackup, ClipboardFormatSnapshotAction, ClipboardGuard, ClipboardSnapshot,
@@ -1548,5 +1577,56 @@ mod tests {
         assert!(should_restore_clipboard_snapshot(None, Some(100)));
         assert!(should_restore_clipboard_snapshot(Some(100), None));
         assert!(should_restore_clipboard_snapshot(None, None));
+    }
+
+    #[test]
+    fn snapshot_preallocation_rejects_empty_snapshot_or_empty_format_before_opening_clipboard() {
+        let empty = ClipboardSnapshot {
+            formats: Vec::new(),
+            skipped_formats: 0,
+            resynthesized_formats: 0,
+            total_bytes: 0,
+        };
+        assert!(prepare_clipboard_snapshot_memories(&empty).is_err());
+
+        let with_empty_format = ClipboardSnapshot {
+            formats: vec![
+                ClipboardFormatBackup {
+                    format: CF_UNICODETEXT,
+                    bytes: vec![0x41, 0x00, 0x00, 0x00],
+                },
+                ClipboardFormatBackup {
+                    format: CF_TEXT,
+                    bytes: Vec::new(),
+                },
+            ],
+            skipped_formats: 0,
+            resynthesized_formats: 0,
+            total_bytes: 4,
+        };
+        assert!(prepare_clipboard_snapshot_memories(&with_empty_format).is_err());
+
+        let valid = ClipboardSnapshot {
+            formats: vec![ClipboardFormatBackup {
+                format: CF_UNICODETEXT,
+                bytes: vec![0x41, 0x00, 0x00, 0x00],
+            }],
+            skipped_formats: 0,
+            resynthesized_formats: 0,
+            total_bytes: 4,
+        };
+        let prepared = prepare_clipboard_snapshot_memories(&valid).expect("preallocate snapshot");
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].0, CF_UNICODETEXT);
+
+        // 空快照必须在重试前直接失败，不触发等待重试。
+        let slow_retry_typing = TypingConfig {
+            clipboard_open_retry_count: 5,
+            clipboard_open_retry_interval_ms: 500,
+            ..TypingConfig::default()
+        };
+        let started = Instant::now();
+        assert!(write_clipboard_snapshot_with_retry(&empty, &slow_retry_typing).is_err());
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }
