@@ -15,11 +15,7 @@ if ($LASTEXITCODE -ne 0) {
 Push-Location ".\src-tauri"
 try {
   $global:LASTEXITCODE = 0
-  # Tauri 2.12.x still reaches quick-xml through plist 1.9.0, which currently
-  # pins quick-xml below RustSec's fixed 0.41.0 line. VoxType does not parse
-  # untrusted plist/XML at runtime; keep these two upstream advisories explicit
-  # so any new vulnerability still fails the release check.
-  cargo audit --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195
+  cargo audit
   if ($LASTEXITCODE -ne 0) {
     throw "cargo audit failed with exit code $LASTEXITCODE"
   }
