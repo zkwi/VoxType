@@ -1,35 +1,48 @@
-# VoxType
+# VoxType · Open-source voice typing for Windows
 
-[简体中文](README.md) · [Wiki](https://github.com/zkwi/VoxType/wiki) · [Setup guide](docs/wiki/Setup-Guide-English.md)
+VoxType (声写) turns speech into text on Windows 10 and Windows 11. Place the cursor in a chat, browser form, or document. Press `Ctrl + Q` to start dictation and press it again to paste the final transcript at the cursor.
 
-## 1. Windows voice typing
+**[Download for Windows x64](https://github.com/zkwi/VoxType/releases/latest)** · [Setup guide](docs/wiki/Setup-Guide-English.md) · [Troubleshooting](docs/wiki/Troubleshooting-English.md) · [简体中文](README.md)
 
-VoxType is an open-source Windows desktop dictation app. Put the cursor in a text field, start speaking, and finish the recording to insert the result into the active app.
+## 1. Speech-to-text and live captions
 
-`Shortcut, Right Alt, Right Ctrl, or middle click → streaming ASR → optional LLM editing → clipboard paste and restore`
+Dictation requires an internet connection and your own credentials for either [Doubao streaming ASR](docs/wiki/Setup-Guide-English.md#doubao-asr-setup) or [Alibaba Cloud FunASR](docs/wiki/Setup-Guide-English.md#alibaba-cloud-funasr-setup). AI editing is off by default.
 
-- **Live feedback.** Floating captions show interim text, processing state, and errors. Output waits for the speech provider's final result.
-- **Optional editing.** Insert short dictation directly or use your configured language model to polish longer passages.
-- **Vocabulary and context.** Add hotwords and writing context, and use Windows OCR from the screen or active window when useful.
-- **Native output.** Choose automatic paste or clipboard-only output. VoxType tries to restore the previous clipboard after pasting.
-- **Local controls.** You manage the credentials and settings. Usage stats store metrics such as character count, duration, and speed.
+- **Live captions** show interim text, processing status, and errors. VoxType waits for the provider's final result before pasting.
+- **Custom vocabulary and screen context** help with names, products, and technical terms. Add hotwords or let Windows OCR read text from the current display or window.
+- **Optional AI editing** uses an OpenAI-compatible model of your choice to polish longer passages. Short phrases can go straight to the input field.
+- **Clipboard restore** brings back the previous clipboard contents when possible. Select clipboard-only mode to paste manually.
+- **Privacy controls** let you manage screen context and history. Usage statistics store metrics such as character counts, duration, and speed. [See what goes to the cloud](#what-goes-to-cloud-services).
 
 <img src="screenshots/voxtype-0.18.0-home-en.png" alt="VoxType Home with a custom shortcut, settings summary, and sample usage" width="820">
 
-## 2. Quick start in three steps
+## 2. Install VoxType and start dictating on Windows
 
-1. **Install and open VoxType.** Download the latest Windows x64 installer, `VoxType_*_x64-setup.exe`, run it, then open VoxType from the Start menu. VoxType supports Windows 10 and 11. [Download the installer](https://github.com/zkwi/VoxType/releases/latest)
-2. **Connect a speech service.** In Speech & Polishing, choose Doubao streaming ASR or Alibaba Cloud Bailian FunASR, enter your provider credentials, and test the connection. The speech console's single API Key is recommended for Doubao. [Setup guide](docs/wiki/Setup-Guide-English.md)
-3. **Dictate.** Focus a text field and press `Ctrl + Q` to start speaking. Press it again to stop. VoxType outputs the final text using the selected paste method. Right Alt, Right Ctrl, and middle click are available in General & Shortcuts.
+1. Download `VoxType_*_x64-setup.exe` from **Assets** on the [latest release](https://github.com/zkwi/VoxType/releases/latest). Run the installer and open VoxType from the Start menu.
+2. In **Speech & Polishing**, choose Doubao or Alibaba Cloud, enter the credentials, and test the connection. For Doubao, start with the API key from the new speech console.
+3. Open Notepad, press `Ctrl + Q`, say a sentence, and press the shortcut again. Once the text appears at the cursor, try dictating in your usual apps. To use Right Alt, Right Ctrl, or the middle mouse button, go to **General & Shortcuts → Start voice input**.
 
 The microphone status, triggers, and settings summary on Home open their respective settings. Choose **View usage details** to open Analytics. The Home footer shows the lifetime counts from local usage history.
+
+### Frequently asked questions
+
+#### Does VoxType work offline? Is it free?
+
+The desktop client is open source under the [MIT license](LICENSE). Dictation sends audio to your chosen cloud provider and requires a connection. Each provider sets its own rates and free quotas for recognition and optional editing.
+
+#### Can I dictate in Chinese and English with my existing keyboard layout?
+
+Yes. VoxType pastes the transcript through the clipboard. For mixed Chinese and English, start with the speech provider's default language setting and add names or technical terms as [hotwords](docs/wiki/Setup-Guide-English.md#hotwords).
+
+#### Why do I see captions but no text in the target app?
+
+Wait for the final result and check that the app allows pasting. Switch to clipboard-only mode, dictate again, and press `Ctrl + V` to test manual paste. [Troubleshoot missing text after recognition](docs/wiki/Troubleshooting-English.md#recognition-works-but-text-is-not-pasted).
 
 ### Microphone and first input
 
 - Allow desktop apps to access the microphone in Windows Settings → Privacy & security → Microphone.
 - If you have multiple microphones, select one in General & Shortcuts → Microphone. Refresh the list after connecting or reconnecting a device.
-- Try your first dictation in a plain-text editor to see the caption and final output.
-- If the connection test passes and no text is inserted, check whether the target app allows paste. You can also select clipboard-only output and paste manually.
+- The connection test checks service access and credentials. If no words appear, [check microphone capture and recognition](docs/wiki/Troubleshooting-English.md#no-text-was-recognized).
 
 ### Main window and tray
 
@@ -45,7 +58,7 @@ The minimum main-window size is `960 × 640`. Closing the window hides it to the
 
 General & Shortcuts includes the window close behavior and launch at Windows sign-in. A configured app can stay in the tray when launched at sign-in.
 
-See the troubleshooting guide for installation, permissions, or connection issues. [Troubleshooting](docs/wiki/Troubleshooting-English.md)
+Visit the [VoxType Wiki](https://github.com/zkwi/VoxType/wiki) for help with [recording shortcuts](docs/wiki/Feature-Guide-English.md#3-global-triggers) and [reducing dictation latency](docs/wiki/Feature-Guide-English.md#15-latency-optimization).
 
 ### Reading input feedback
 

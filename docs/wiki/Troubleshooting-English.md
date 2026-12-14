@@ -1,8 +1,8 @@
-# VoxType Troubleshooting
+# Troubleshoot VoxType on Windows · Shortcuts, missing text, and paste errors
 
-This page is the repository draft mirror for the GitHub Wiki `Troubleshooting-English` page, so the Wiki and repository docs do not drift apart.
+If recording never starts, check the shortcut. If recording starts but no words appear, check the microphone and speech service. If the transcript appears on Home, check the target app and clipboard.
 
-简体中文版本：[常见问题与排障](Troubleshooting)
+[Shortcut does nothing](#ctrl--q-does-nothing) · [No text recognized](#no-text-was-recognized) · [Speech service test fails](#asr-test-fails) · [Text does not paste](#recognition-works-but-text-is-not-pasted) · [简体中文](https://github.com/zkwi/VoxType/wiki/Troubleshooting)
 
 ## Quick Checklist
 
@@ -254,9 +254,7 @@ If the test preview is poor, confirm that the Windows Chinese OCR language capab
 
 ## Update Fails
 
-If in-app update fails, download the latest installer manually from GitHub Releases:
-
-<https://github.com/zkwi/VoxType/releases>
+If the in-app update fails, download the Windows x64 installer from **Assets** on the [latest VoxType release](https://github.com/zkwi/VoxType/releases/latest).
 
 You usually do not need to uninstall the old version first. If the installer says files are in use, exit VoxType from the tray and try again.
 

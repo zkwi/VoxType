@@ -1,8 +1,8 @@
-# 声写 VoxType 常见问题与排障
+# 声写 VoxType 排障 · 快捷键无反应、录音没文字或粘贴失败
 
-本页面是 GitHub Wiki `Troubleshooting` 的仓库内草稿镜像，用于避免线上 Wiki 与仓库文档长期漂移。
+先看故障发生在哪一步。没有开始录音时检查触发方式，录音后没有文字时检查麦克风和识别服务，首页已有结果时检查目标窗口与剪贴板。
 
-English version: [Troubleshooting](Troubleshooting-English)
+[快捷键无反应](#按-ctrl--q-没有反应) · [录音没文字](#没有识别到文字) · [识别连接测试失败](#asr-测试失败) · [没有自动粘贴](#识别成功但没有粘贴) · [English](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English)
 
 ## 快速检查
 
@@ -254,9 +254,7 @@ VoxType 会尽量恢复常见剪贴板格式。截图这类位图只要不超过
 
 ## 更新异常
 
-如果应用内更新失败，可以到 GitHub Releases 手动下载最新安装包：
-
-<https://github.com/zkwi/VoxType/releases>
+如果应用内更新失败，请从 [VoxType 最新版本](https://github.com/zkwi/VoxType/releases/latest)页面的 **Assets** 下载 Windows x64 安装包。
 
 安装新版本前通常不需要卸载旧版本。若安装器提示文件占用，退出托盘中的 VoxType 后重试。
 

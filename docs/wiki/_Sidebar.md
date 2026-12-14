@@ -1,13 +1,15 @@
+**[下载 Windows x64 版 · Download](https://github.com/zkwi/VoxType/releases/latest)**
+
 ## 简体中文
 
-- [首页](Home)
-- [用户配置指南](Setup-Guide)
-- [功能特性与使用优化](Feature-Guide)
-- [常见问题与排障](Troubleshooting)
+- [声写 VoxType 首页](https://github.com/zkwi/VoxType/wiki)
+- [安装与配置语音识别](https://github.com/zkwi/VoxType/wiki/Setup-Guide)
+- [快捷键、热词与粘贴](https://github.com/zkwi/VoxType/wiki/Feature-Guide)
+- [语音输入排障](https://github.com/zkwi/VoxType/wiki/Troubleshooting)
 
 ## English
 
-- [Home](Home)
-- [User Configuration Guide](Setup-Guide-English)
-- [Features and Usage Optimization](Feature-Guide-English)
-- [Troubleshooting](Troubleshooting-English)
+- [VoxType home](https://github.com/zkwi/VoxType/wiki)
+- [Install and set up dictation](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English)
+- [Shortcuts, hotwords, and paste](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English)
+- [Troubleshooting](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English)
