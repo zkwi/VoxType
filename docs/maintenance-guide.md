@@ -83,7 +83,7 @@ cargo test --lib real_clipboard -- --ignored --nocapture --test-threads=1
 
 VoxType 常驻托盘，窗口隐藏时 WebView 仍会运行。新增定时器、轮询或循环动画时，确认它在窗口隐藏期间会停下来；排查后台占用可直接看进程的 CPU 时间增量，空闲时应接近零。
 
-主进程自己也要看：按线程看 CPU 时间和每秒上下文切换次数，空闲时主线程应该只有个位数。托盘库 `tray-icon` 的“鼠标离开图标”定时器在上游有缺陷，可能永远不停，表现为主线程稳定在每秒两百多次切换、常驻约 0.75% 单核；`tray.rs` 在托盘图标安静 2 秒后替它停掉，并记一条 info 日志。这个规避依赖该库的窗口类名 `tray_icon_app`；定时器编号随版本变过（0.24.1 是 `6008`，0.25.1 是 `6007`），所以按 `6000-6031` 整段清理。升级 Tauri 带动 `tray-icon` 版本变化后，对照新版源码确认类名没变、定时器编号仍在这个区间内。上游对应 [tauri-apps/tray-icon#292](https://github.com/tauri-apps/tray-icon/issues/292)，修复 PR 是 [#371](https://github.com/tauri-apps/tray-icon/pull/371)；修复随 Tauri 升级进来之后把这段规避删除。
+按线程检查主进程的 CPU 时间和每秒上下文切换次数，空闲时主线程通常只有个位数。用鼠标滑过托盘图标，再移开或关闭托盘溢出区域，确认主线程恢复空闲。Tauri 2.13 引入的 `tray-icon 0.27.0` 已包含[上游定时器修复](https://docs.rs/crate/tray-icon/0.27.0/source/src/platform_impl/windows/mod.rs)，VoxType 已删除旧版清理线程和按编号停止系统定时器的逻辑。旧实现可从 Git 标签 `v0.23.1` 的 `src-tauri/src/tray.rs` 找回。
 
 日志每行带毫秒时间戳，可以直接用相邻两行相减还原各阶段耗时，例如“收到停止录音请求 → 粘贴快捷键已发送”。
 
