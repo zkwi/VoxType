@@ -70,12 +70,13 @@ Statistics store non-body metrics only. Even when recent context and automatic h
 
 ## Clipboard and background cost
 
-Clipboard code lives only in `text_output.rs`. Keep two constraints intact:
+Clipboard I/O lives in `text_output.rs`. Saving settings updates the cache policy. Keep the following constraints intact.
 
 - The clipboard must be opened with an owner window that belongs to the calling thread; do not fall back to `OpenClipboard(NULL)`. A NULL open can be taken over by any other program that also passes NULL, which surfaces as "Thread does not have a clipboard open" on the next read.
 - Before reporting "some formats were not backed up", exclude formats that Windows re-synthesizes from a captured one. Otherwise every dictation reports a false warning whenever a screenshot is on the clipboard.
+- Keep the same owner window for writing and readback. Allocate restoration buffers before opening the clipboard. Check the current content and restore within a single open operation on every retry.
 
-Each has a manual regression test that rewrites the real system clipboard and restores it afterwards. They are ignored by default; run them after touching clipboard logic:
+Three native tests temporarily replace the system clipboard. Local test runs skip them by default. CI runs them serially on disposable GitHub-hosted Windows runners. For manual verification in an isolated environment, run the following command from `src-tauri` and check the output for any `skipped:` messages.
 
 ```powershell
 cargo test --lib real_clipboard -- --ignored --nocapture --test-threads=1

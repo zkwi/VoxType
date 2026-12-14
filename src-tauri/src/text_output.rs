@@ -105,9 +105,26 @@ struct CachedClipboardSnapshot {
 #[derive(Default)]
 struct ClipboardSnapshotCache {
     entry: Option<CachedClipboardSnapshot>,
+    disabled: bool,
 }
 
 impl ClipboardSnapshotCache {
+    fn apply_settings(&mut self, typing: &TypingConfig) {
+        self.disabled =
+            !typing.restore_clipboard_after_paste || typing.paste_method == "clipboard_only";
+        if self.disabled {
+            self.clear();
+        }
+    }
+
+    fn expire_at(&mut self, now: Instant) {
+        if self.entry.as_ref().is_some_and(|cached| {
+            now.saturating_duration_since(cached.cached_at) >= CLIPBOARD_SNAPSHOT_CACHE_TTL
+        }) {
+            self.clear();
+        }
+    }
+
     fn lookup(&mut self, current_seq: Option<u32>, max_bytes: usize) -> Option<ClipboardSnapshot> {
         self.lookup_at(current_seq, max_bytes, Instant::now())
     }
@@ -122,48 +139,43 @@ impl ClipboardSnapshotCache {
             self.entry = None;
             return None;
         };
+        self.expire_at(now);
         let effective_max_bytes = max_bytes.min(CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES);
-        let is_valid = self.entry.as_ref().is_some_and(|cached| {
-            cached.sequence_number == seq
-                && now.saturating_duration_since(cached.cached_at) < CLIPBOARD_SNAPSHOT_CACHE_TTL
-                && cached.snapshot.total_bytes <= effective_max_bytes
-        });
-        if is_valid {
-            self.entry.as_ref().map(|cached| cached.snapshot.clone())
-        } else {
-            // 序号变化、超过 TTL 或超出配置体积上限时立刻淘汰，避免敏感剪贴板快照滞留内存。
-            self.entry = None;
-            None
-        }
+        // 写入识别结果后旧序号失效。将快照移交给本轮，恢复成功后再按新序号放回。
+        self.entry
+            .take()
+            .filter(|cached| {
+                cached.sequence_number == seq && cached.snapshot.total_bytes <= effective_max_bytes
+            })
+            .map(|cached| cached.snapshot)
     }
 
-    fn store_restored(&mut self, restored_seq: Option<u32>, snapshot: &ClipboardSnapshot) {
+    fn store_restored(&mut self, restored_seq: Option<u32>, snapshot: ClipboardSnapshot) {
         self.store_restored_at(restored_seq, snapshot, Instant::now());
     }
 
     fn store_restored_at(
         &mut self,
         restored_seq: Option<u32>,
-        snapshot: &ClipboardSnapshot,
+        mut snapshot: ClipboardSnapshot,
         now: Instant,
     ) {
         let Some(seq) = restored_seq else {
             self.entry = None;
             return;
         };
-        if snapshot.total_bytes > CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES {
+        if self.disabled || snapshot.total_bytes > CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES {
             self.entry = None;
             return;
         }
         // 恢复完成后，当前系统剪贴板只包含刚写回去的格式（及系统可自动合成的格式），
         // 后续若序列号未变，复用该内存快照不会再产生新的格式丢失。
-        let mut cached = snapshot.clone();
-        cached.skipped_formats = 0;
-        cached.resynthesized_formats = 0;
+        snapshot.skipped_formats = 0;
+        snapshot.resynthesized_formats = 0;
         self.entry = Some(CachedClipboardSnapshot {
             sequence_number: seq,
             cached_at: now,
-            snapshot: cached,
+            snapshot,
         });
     }
 
@@ -173,7 +185,16 @@ impl ClipboardSnapshotCache {
 }
 
 static CLIPBOARD_SNAPSHOT_CACHE: Mutex<ClipboardSnapshotCache> =
-    Mutex::new(ClipboardSnapshotCache { entry: None });
+    Mutex::new(ClipboardSnapshotCache {
+        entry: None,
+        disabled: false,
+    });
+
+pub(crate) fn apply_clipboard_cache_settings(typing: &TypingConfig) {
+    if let Ok(mut cache) = CLIPBOARD_SNAPSHOT_CACHE.lock() {
+        cache.apply_settings(typing);
+    }
+}
 
 fn lookup_cached_clipboard_snapshot(
     current_seq: Option<u32>,
@@ -185,9 +206,18 @@ fn lookup_cached_clipboard_snapshot(
         .and_then(|mut cache| cache.lookup(current_seq, max_bytes))
 }
 
-fn store_cached_clipboard_snapshot(restored_seq: Option<u32>, snapshot: &ClipboardSnapshot) {
+fn store_cached_clipboard_snapshot(restored_seq: Option<u32>, snapshot: ClipboardSnapshot) {
     if let Ok(mut cache) = CLIPBOARD_SNAPSHOT_CACHE.lock() {
         cache.store_restored(restored_seq, snapshot);
+        if cache.entry.is_some() {
+            // 即使用户不再录音也按期释放。定时任务不持有快照，旧任务不会清掉新缓存。
+            tauri::async_runtime::spawn(async {
+                tokio::time::sleep(CLIPBOARD_SNAPSHOT_CACHE_TTL).await;
+                if let Ok(mut cache) = CLIPBOARD_SNAPSHOT_CACHE.lock() {
+                    cache.expire_at(Instant::now());
+                }
+            });
+        }
     }
 }
 
@@ -206,7 +236,7 @@ fn clear_cached_clipboard_snapshot() {
 struct ClipboardOwnerWindow(HWND);
 
 impl ClipboardOwnerWindow {
-    fn create() -> Option<Self> {
+    fn create() -> Result<Self, String> {
         // 消息窗口不会出现在屏幕和任务栏上，也收不到广播消息，不需要消息循环。
         unsafe {
             CreateWindowExW(
@@ -224,8 +254,8 @@ impl ClipboardOwnerWindow {
                 None,
             )
         }
-        .ok()
         .map(Self)
+        .map_err(|err| format!("创建剪贴板属主窗口失败: {err}"))
     }
 }
 
@@ -240,17 +270,16 @@ impl Drop for ClipboardOwnerWindow {
 
 struct ClipboardGuard {
     // 字段在 `Drop::drop` 之后才析构：先关闭剪贴板，再销毁属主窗口。
-    _owner: Option<ClipboardOwnerWindow>,
+    _owner: ClipboardOwnerWindow,
 }
 
 impl ClipboardGuard {
     fn open() -> Result<Self, String> {
-        // 窗口创建失败时退回无属主打开，至少保持旧行为可用。
-        let owner = ClipboardOwnerWindow::create();
-        let owner_hwnd = owner.as_ref().map(|window| window.0);
+        // 创建失败交给外层重试，不能在没有属主窗口时清空剪贴板。
+        let owner = ClipboardOwnerWindow::create()?;
         let mut last_error = String::new();
         for attempt in 0..CLIPBOARD_OPEN_QUICK_ATTEMPTS {
-            match unsafe { OpenClipboard(owner_hwnd) } {
+            match unsafe { OpenClipboard(Some(owner.0)) } {
                 Ok(()) => return Ok(Self { _owner: owner }),
                 Err(err) => {
                     last_error = err.to_string();
@@ -399,6 +428,11 @@ enum RestoreAfterSeqChange {
     SkipReadFailed,
 }
 
+enum SnapshotRestore {
+    Restored(Option<u32>),
+    Skipped(RestoreAfterSeqChange),
+}
+
 /// 将最终文本写入剪贴板，并按配置决定是否发送粘贴快捷键。
 ///
 /// 该函数会短暂占用系统剪贴板。调用方必须保留最终文本的用户兜底提示：
@@ -481,50 +515,19 @@ pub fn output_text(
     on_output_sent();
     if let ClipboardBackup::Snapshot(original) = original_clipboard {
         thread::sleep(clipboard_restore_delay(typing));
-        let current_seq = current_clipboard_sequence_number();
-        if !should_restore_clipboard_snapshot(paste_receipt.sequence_number, current_seq) {
-            let current_text = read_clipboard_unicode_text_with_retry(typing);
-            match evaluate_restore_after_sequence_change(text, &current_text) {
-                RestoreAfterSeqChange::RestoreUnchangedText => {
-                    app_log::info(format!(
-                        "粘贴后剪贴板序号变化但文本未变，继续恢复原剪贴板: written_seq={:?}, current_seq={:?}",
-                        paste_receipt.sequence_number, current_seq
-                    ));
-                }
-                RestoreAfterSeqChange::SkipTextChanged => {
-                    clear_cached_clipboard_snapshot();
-                    app_log::info(format!(
-                        "粘贴后剪贴板文本已变化，跳过恢复原剪贴板: written_seq={:?}, current_seq={:?}",
-                        paste_receipt.sequence_number, current_seq
-                    ));
-                    return Ok(OutputResult::ok());
-                }
-                RestoreAfterSeqChange::SkipNoTextFormat => {
-                    clear_cached_clipboard_snapshot();
-                    app_log::info(format!(
-                        "粘贴后剪贴板已不含文本格式，跳过恢复原剪贴板: written_seq={:?}, current_seq={:?}",
-                        paste_receipt.sequence_number, current_seq
-                    ));
-                    return Ok(OutputResult::ok());
-                }
-                RestoreAfterSeqChange::SkipReadFailed => {
-                    clear_cached_clipboard_snapshot();
-                    let err = current_text
-                        .as_ref()
-                        .err()
-                        .map(String::as_str)
-                        .unwrap_or("unknown");
-                    app_log::warn(format!(
-                        "粘贴后剪贴板序号变化且读取校验失败，跳过恢复原剪贴板: written_seq={:?}, current_seq={:?}, err={}",
-                        paste_receipt.sequence_number, current_seq, err
-                    ));
-                    return Ok(OutputResult::ok());
-                }
+        match write_clipboard_snapshot_with_retry(
+            &original,
+            typing,
+            Some((text, paste_receipt.sequence_number)),
+        ) {
+            Ok(SnapshotRestore::Skipped(reason)) => {
+                clear_cached_clipboard_snapshot();
+                app_log::info(format!(
+                    "粘贴后无法确认仍为本次文本，跳过恢复原剪贴板: reason={reason:?}"
+                ));
+                Ok(OutputResult::ok())
             }
-        }
-        match write_clipboard_snapshot_with_retry(&original, typing) {
-            Ok(restored_seq) => {
-                store_cached_clipboard_snapshot(restored_seq, &original);
+            Ok(SnapshotRestore::Restored(restored_seq)) => {
                 app_log::info(format!(
                     "发送粘贴快捷键后已恢复原剪贴板: clipboard_snapshot_formats={}, clipboard_skipped_formats={}, clipboard_resynthesized_formats={}, clipboard_snapshot_bytes={}, clipboard_restore_delay_ms={}",
                     original.formats.len(),
@@ -533,7 +536,9 @@ pub fn output_text(
                     original.total_bytes,
                     typing.clipboard_restore_delay_ms
                 ));
-                if original.skipped_formats > 0 {
+                let partial = original.skipped_formats > 0;
+                store_cached_clipboard_snapshot(restored_seq, original);
+                if partial {
                     let warning =
                         "原剪贴板内容较大或包含特殊格式，已恢复可备份部分，部分格式未备份。"
                             .to_string();
@@ -598,23 +603,38 @@ fn read_clipboard_text_with_retry(typing: &TypingConfig) -> Result<String, Strin
     with_clipboard_retry(typing, read_clipboard_text)
 }
 
-fn read_clipboard_unicode_text_with_retry(typing: &TypingConfig) -> Result<Option<String>, String> {
-    with_clipboard_retry(typing, read_clipboard_unicode_text)
-}
-
 fn write_clipboard_snapshot_with_retry(
     snapshot: &ClipboardSnapshot,
     typing: &TypingConfig,
-) -> Result<Option<u32>, String> {
-    // 在进入重试循环前仅校验并预分配一次全部 HGLOBAL 内存：
-    // 1. 空快照或空格式立刻报错，不再徒劳等待重试；
-    // 2. OpenClipboard 遇占锁重试时直接复用已拷贝好的 HGLOBAL，避免多 MB 反复分配拷贝。
+    mut expected: Option<(&str, Option<u32>)>,
+) -> Result<SnapshotRestore, String> {
+    // 分配和拷贝可能耗时，先在锁外完成。每次重试都在真正清空前、同一把锁内复核，
+    // 不能用申请内存或等待其他进程释放剪贴板之前的序号决定是否覆盖。
     let mut prepared = Some(prepare_clipboard_snapshot_memories(snapshot)?);
     with_clipboard_retry_mut(typing, || {
         if prepared.is_none() {
             prepared = Some(prepare_clipboard_snapshot_memories(snapshot)?);
         }
-        write_prepared_clipboard_snapshot(&mut prepared)
+        let clipboard = ClipboardGuard::open()?;
+        if let Some((text, written_seq)) = expected {
+            let current_seq = current_clipboard_sequence_number();
+            if !clipboard_sequence_matches(written_seq, current_seq) {
+                let current_text = read_open_clipboard_unicode_text(&clipboard);
+                let decision = evaluate_restore_after_sequence_change(text, &current_text);
+                if decision != RestoreAfterSeqChange::RestoreUnchangedText {
+                    return Ok(SnapshotRestore::Skipped(decision));
+                }
+                app_log::info("粘贴后剪贴板序号变化但文本未变，继续恢复原剪贴板。");
+            }
+        }
+        let result = write_prepared_clipboard_snapshot(&clipboard, &mut prepared);
+        // 部分格式已交给系统时，只有剪贴板仍保持本次写入的状态才可重试。
+        if result.is_err() && prepared.is_none() {
+            if let Some((_, seq)) = &mut expected {
+                *seq = current_clipboard_sequence_number();
+            }
+        }
+        result.map(SnapshotRestore::Restored)
     })
 }
 
@@ -655,18 +675,11 @@ fn should_skip_pre_paste_readback(
     receipt: &ClipboardWriteReceipt,
     current_seq: Option<u32>,
 ) -> bool {
-    receipt.readback_verified
-        && matches!(
-            (receipt.sequence_number, current_seq),
-            (Some(expected), Some(actual)) if expected == actual
-        )
+    receipt.readback_verified && clipboard_sequence_matches(receipt.sequence_number, current_seq)
 }
 
-fn should_restore_clipboard_snapshot(written_seq: Option<u32>, current_seq: Option<u32>) -> bool {
-    match (written_seq, current_seq) {
-        (Some(expected), Some(actual)) => expected == actual,
-        _ => true,
-    }
+fn clipboard_sequence_matches(written_seq: Option<u32>, current_seq: Option<u32>) -> bool {
+    written_seq.is_some() && written_seq == current_seq
 }
 
 fn evaluate_restore_after_sequence_change(
@@ -852,11 +865,11 @@ fn is_resynthesized_after_restore(skipped_format: u32, captured_formats: &[u32])
 }
 
 fn read_clipboard_text() -> Result<String, String> {
-    read_clipboard_unicode_text().map(Option::unwrap_or_default)
+    let clipboard = ClipboardGuard::open()?;
+    read_open_clipboard_unicode_text(&clipboard).map(Option::unwrap_or_default)
 }
 
-fn read_clipboard_unicode_text() -> Result<Option<String>, String> {
-    let _clipboard = ClipboardGuard::open()?;
+fn read_open_clipboard_unicode_text(_clipboard: &ClipboardGuard) -> Result<Option<String>, String> {
     unsafe {
         if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
             return Ok(None);
@@ -932,7 +945,7 @@ fn is_known_non_memory_clipboard_format(format: u32) -> bool {
     ) || (CF_GDIOBJFIRST..=CF_GDIOBJLAST).contains(&format)
 }
 
-fn write_clipboard_text(text: &str) -> Result<(), String> {
+fn write_clipboard_text_verified(text: &str) -> Result<ClipboardWriteReceipt, String> {
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
     let byte_len = utf16.len() * size_of::<u16>();
@@ -943,12 +956,27 @@ fn write_clipboard_text(text: &str) -> Result<(), String> {
             std::ptr::copy_nonoverlapping(utf16.as_ptr(), locked.as_mut_ptr(), utf16.len());
         }
 
-        let _clipboard = ClipboardGuard::open()?;
+        let clipboard = ClipboardGuard::open()?;
         EmptyClipboard().map_err(|err| format!("清空剪贴板失败: {}", err))?;
         SetClipboardData(CF_UNICODETEXT, Some(memory.clipboard_handle()))
             .map_err(|err| format!("写入剪贴板失败: {}", err))?;
         memory.transfer_to_clipboard();
-        Ok(())
+        // 关闭后剪贴板同步工具可能立即占锁。直接在写入窗口内读回，粘贴前仍核对序号。
+        let written_at = Instant::now();
+        let readback = read_open_clipboard_unicode_text(&clipboard).map(Option::unwrap_or_default);
+        let sequence_number = current_clipboard_sequence_number();
+        drop(clipboard);
+        let verified = clipboard_write_readback_verdict(text, readback)?;
+        let readback_verified = verified && sequence_number.is_some();
+        app_log::info(format!(
+            "剪贴板写入完成: chars={}, readback_verified={readback_verified}",
+            text.chars().count()
+        ));
+        Ok(ClipboardWriteReceipt {
+            written_at,
+            sequence_number,
+            readback_verified,
+        })
     }
 }
 
@@ -978,11 +1006,11 @@ fn prepare_clipboard_snapshot_memories(
 }
 
 fn write_prepared_clipboard_snapshot(
+    _clipboard: &ClipboardGuard,
     prepared: &mut Option<Vec<(u32, OwnedGlobalMemory)>>,
 ) -> Result<Option<u32>, String> {
     // OpenClipboard / EmptyClipboard 失败时不消耗 prepared，重试可直接复用预分配好的 HGLOBAL；
     // 必须在持有 ClipboardGuard 期间读取最终序列号，避免 CloseClipboard 后被其他程序并发改写污染快照缓存。
-    let _clipboard = ClipboardGuard::open()?;
     unsafe {
         EmptyClipboard().map_err(|err| format!("清空剪贴板失败: {}", err))?;
         let entries = prepared
@@ -995,29 +1023,6 @@ fn write_prepared_clipboard_snapshot(
         }
     }
     Ok(current_clipboard_sequence_number())
-}
-
-fn write_clipboard_text_verified(text: &str) -> Result<ClipboardWriteReceipt, String> {
-    write_clipboard_text(text)?;
-    let written_at = Instant::now();
-    let seq_after_write = current_clipboard_sequence_number();
-    let readback_ok = clipboard_write_readback_verdict(text, read_clipboard_text())?;
-    let seq_after_verify = current_clipboard_sequence_number();
-    let readback_verified =
-        readback_ok && seq_after_write.is_some() && seq_after_verify == seq_after_write;
-    if readback_ok {
-        app_log::info(format!(
-            "剪贴板写入已确认: chars={}, readback_verified=true",
-            text.chars().count()
-        ));
-    } else {
-        app_log::warn("剪贴板写入后读回校验失败，已接受写入结果继续输出。");
-    }
-    Ok(ClipboardWriteReceipt {
-        written_at,
-        sequence_number: seq_after_write,
-        readback_verified,
-    })
 }
 
 fn clipboard_write_readback_verdict(
@@ -1071,13 +1076,13 @@ fn send_key_event(key: VIRTUAL_KEY, key_up: bool, extended: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        clipboard_format_snapshot_action, clipboard_restore_delay, clipboard_text_ready_for_paste,
-        clipboard_write_readback_verdict, effective_clipboard_restore_delay_ms,
-        evaluate_restore_after_sequence_change, is_known_non_memory_clipboard_format,
-        is_quiet_output_warning_code, is_resynthesized_after_restore, output_text,
-        prepare_clipboard_snapshot_memories, read_clipboard_backup_with_retry, read_clipboard_text,
-        remaining_paste_delay, sanitize_window_class_name, should_restore_clipboard_snapshot,
-        should_skip_pre_paste_readback, snapshot_time_budget_exceeded,
+        clipboard_format_snapshot_action, clipboard_restore_delay, clipboard_sequence_matches,
+        clipboard_text_ready_for_paste, clipboard_write_readback_verdict,
+        effective_clipboard_restore_delay_ms, evaluate_restore_after_sequence_change,
+        is_known_non_memory_clipboard_format, is_quiet_output_warning_code,
+        is_resynthesized_after_restore, output_text, prepare_clipboard_snapshot_memories,
+        read_clipboard_backup_with_retry, read_clipboard_text, remaining_paste_delay,
+        sanitize_window_class_name, should_skip_pre_paste_readback, snapshot_time_budget_exceeded,
         write_clipboard_snapshot_with_retry, write_clipboard_text_verified, ClipboardBackup,
         ClipboardFormatBackup, ClipboardFormatSnapshotAction, ClipboardGuard, ClipboardSnapshot,
         ClipboardSnapshotCache, ClipboardWriteReceipt, LockedMemory, OwnedGlobalMemory,
@@ -1275,7 +1280,7 @@ mod tests {
             total_bytes: 1_024,
         };
         let base = Instant::now();
-        cache.store_restored_at(Some(42), &snapshot, base);
+        cache.store_restored_at(Some(42), snapshot.clone(), base);
 
         let hit = cache
             .lookup_at(Some(42), 2_048, base + Duration::from_secs(60))
@@ -1285,41 +1290,84 @@ mod tests {
         assert_eq!(hit.skipped_formats, 0);
         assert_eq!(hit.resynthesized_formats, 0);
 
+        assert!(cache.entry.is_none(), "命中后快照应移出缓存，等待本次恢复");
         // 序号变化必须立刻淘汰缓存，避免敏感快照继续滞留内存。
+        cache.store_restored_at(Some(42), hit, base);
         assert!(cache.lookup_at(Some(43), 2_048, base).is_none());
         assert!(cache.entry.is_none());
 
         // 超过 5 分钟 TTL 必须淘汰缓存。
-        cache.store_restored_at(Some(42), &snapshot, base);
+        cache.store_restored_at(Some(42), snapshot.clone(), base);
         assert!(cache
             .lookup_at(Some(42), 2_048, base + CLIPBOARD_SNAPSHOT_CACHE_TTL)
             .is_none());
         assert!(cache.entry.is_none());
 
         // 配置上限缩小导致超出 max_bytes 时立刻淘汰。
-        cache.store_restored_at(Some(42), &snapshot, base);
+        cache.store_restored_at(Some(42), snapshot.clone(), base);
         assert!(cache.lookup_at(Some(42), 512, base).is_none());
         assert!(cache.entry.is_none());
 
         // 序列号缺失时淘汰缓存。
-        cache.store_restored_at(Some(42), &snapshot, base);
+        cache.store_restored_at(Some(42), snapshot.clone(), base);
         assert!(cache.lookup_at(None, 2_048, base).is_none());
         assert!(cache.entry.is_none());
 
         // 超过最大缓存体积上限（16 MiB）拒绝缓存并清空旧项。
-        cache.store_restored_at(Some(42), &snapshot, base);
+        cache.store_restored_at(Some(42), snapshot.clone(), base);
         let oversized = ClipboardSnapshot {
             formats: vec![],
             skipped_formats: 0,
             resynthesized_formats: 0,
             total_bytes: CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES + 1,
         };
-        cache.store_restored_at(Some(99), &oversized, base);
+        cache.store_restored_at(Some(99), oversized, base);
         assert!(cache.entry.is_none());
 
-        cache.store_restored_at(Some(42), &snapshot, base);
+        cache.store_restored_at(Some(42), snapshot.clone(), base);
         cache.clear();
         assert!(cache.entry.is_none());
+    }
+
+    #[test]
+    fn cache_expires_while_idle_and_does_not_repopulate_after_disabling_restore() {
+        let mut cache = ClipboardSnapshotCache::default();
+        let snapshot = ClipboardSnapshot {
+            formats: vec![ClipboardFormatBackup {
+                format: CF_UNICODETEXT,
+                bytes: vec![65, 0, 0, 0],
+            }],
+            skipped_formats: 0,
+            resynthesized_formats: 0,
+            total_bytes: 4,
+        };
+        let base = Instant::now();
+        let later = base + Duration::from_secs(1);
+        cache.store_restored_at(Some(1), snapshot.clone(), base);
+        cache.store_restored_at(Some(2), snapshot.clone(), later);
+        cache.expire_at(base + CLIPBOARD_SNAPSHOT_CACHE_TTL);
+        assert_eq!(cache.entry.as_ref().unwrap().sequence_number, 2);
+        cache.expire_at(later + CLIPBOARD_SNAPSHOT_CACHE_TTL);
+        assert!(cache.entry.is_none());
+
+        for disabled in [
+            TypingConfig {
+                restore_clipboard_after_paste: false,
+                ..Default::default()
+            },
+            TypingConfig {
+                paste_method: "clipboard_only".into(),
+                ..Default::default()
+            },
+        ] {
+            cache.apply_settings(&TypingConfig::default());
+            cache.store_restored_at(Some(3), snapshot.clone(), base);
+            assert!(cache.entry.is_some());
+            cache.apply_settings(&disabled);
+            assert!(cache.entry.is_none());
+            cache.store_restored_at(Some(4), snapshot.clone(), later);
+            assert!(cache.entry.is_none());
+        }
     }
 
     #[test]
@@ -1396,7 +1444,7 @@ mod tests {
         assert_eq!(remaining_paste_delay(0, Duration::ZERO), Duration::ZERO);
     }
 
-    /// 两条手工回归都要独占真实系统剪贴板。并行运行会互相覆盖，还可能把对方写入的测试内容
+    /// 手工回归都要独占真实系统剪贴板。并行运行会互相覆盖，还可能把对方写入的测试内容
     /// 当成"原内容"恢复回去，所以即使忘了加 `--test-threads=1` 也让它们串行。
     static REAL_CLIPBOARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1410,7 +1458,7 @@ mod tests {
         fn drop(&mut self) {
             let restored = match &self.original {
                 ClipboardBackup::Snapshot(snapshot) => {
-                    write_clipboard_snapshot_with_retry(snapshot, &self.typing).is_ok()
+                    write_clipboard_snapshot_with_retry(snapshot, &self.typing, None).is_ok()
                 }
                 _ => ClipboardGuard::open().is_ok_and(|_guard| unsafe { EmptyClipboard() }.is_ok()),
             };
@@ -1454,7 +1502,8 @@ mod tests {
         };
 
         let text = "VoxType 剪贴板回归 clipboard regression";
-        write_clipboard_text_verified(text).expect("write and verify text");
+        let receipt = write_clipboard_text_verified(text).expect("write and verify text");
+        assert!(receipt.readback_verified);
         // 写入用的属主窗口此时已经销毁：内容必须还在。
         assert_eq!(read_clipboard_text().expect("read text back"), text);
 
@@ -1474,6 +1523,41 @@ mod tests {
             assert!(!opened_by_other_thread);
             assert!(unsafe { GetClipboardData(CF_UNICODETEXT) }.is_ok());
         }
+    }
+
+    #[test]
+    #[ignore = "touches the real system clipboard; run manually"]
+    fn real_clipboard_restore_preserves_new_copy_and_accepts_resynthesized_text() {
+        let _exclusive = REAL_CLIPBOARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let typing = TypingConfig::default();
+        let Some(_restore) = take_over_real_clipboard(&typing) else {
+            return;
+        };
+        write_clipboard_text_verified("原内容").unwrap();
+        let ClipboardBackup::Snapshot(original) =
+            read_clipboard_backup_with_retry(&typing).unwrap()
+        else {
+            panic!("expected a text snapshot");
+        };
+        let text = "第一行\n第二行";
+        let receipt = write_clipboard_text_verified(text).unwrap();
+        let expected = Some((text, receipt.sequence_number));
+        write_clipboard_text_verified("新复制的内容").unwrap();
+        assert!(matches!(
+            write_clipboard_snapshot_with_retry(&original, &typing, expected),
+            Ok(super::SnapshotRestore::Skipped(
+                RestoreAfterSeqChange::SkipTextChanged
+            ))
+        ));
+        assert_eq!(read_clipboard_text().unwrap(), "新复制的内容");
+        write_clipboard_text_verified("第一行\r\n第二行").unwrap();
+        assert!(matches!(
+            write_clipboard_snapshot_with_retry(&original, &typing, expected),
+            Ok(super::SnapshotRestore::Restored(_))
+        ));
+        assert_eq!(read_clipboard_text().unwrap(), "原内容");
     }
 
     /// 手工回归：验证"截图在剪贴板里"时快照不再误报丢失，且恢复后位图句柄格式仍可用。
@@ -1510,7 +1594,8 @@ mod tests {
             skipped_formats: 0,
             resynthesized_formats: 0,
         };
-        write_clipboard_snapshot_with_retry(&image_only, &typing).expect("put image on clipboard");
+        write_clipboard_snapshot_with_retry(&image_only, &typing, None)
+            .expect("put image on clipboard");
 
         let ClipboardBackup::Snapshot(snapshot) =
             read_clipboard_backup_with_retry(&typing).expect("snapshot image clipboard")
@@ -1522,7 +1607,8 @@ mod tests {
         assert!(snapshot.resynthesized_formats >= 1);
         assert_eq!(snapshot.skipped_formats, 0);
 
-        write_clipboard_snapshot_with_retry(&snapshot, &typing).expect("restore image snapshot");
+        write_clipboard_snapshot_with_retry(&snapshot, &typing, None)
+            .expect("restore image snapshot");
         {
             let _guard = ClipboardGuard::open().expect("open clipboard");
             assert!(unsafe { IsClipboardFormatAvailable(CF_BITMAP) }.is_ok());
@@ -1569,14 +1655,14 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_restore_skips_when_sequence_number_changed_after_paste() {
-        assert!(should_restore_clipboard_snapshot(Some(100), Some(100)));
-        assert!(!should_restore_clipboard_snapshot(Some(100), Some(101)));
-        assert!(!should_restore_clipboard_snapshot(Some(100), Some(99)));
-        // 系统未返回有效序号时退回旧行为，继续尝试恢复。
-        assert!(should_restore_clipboard_snapshot(None, Some(100)));
-        assert!(should_restore_clipboard_snapshot(Some(100), None));
-        assert!(should_restore_clipboard_snapshot(None, None));
+    fn changed_or_missing_sequence_requires_locked_text_comparison() {
+        assert!(clipboard_sequence_matches(Some(100), Some(100)));
+        assert!(!clipboard_sequence_matches(Some(100), Some(101)));
+        assert!(!clipboard_sequence_matches(Some(100), Some(99)));
+        // 缺少有效序号时也必须核对文本，不能盲目清空。
+        assert!(!clipboard_sequence_matches(None, Some(100)));
+        assert!(!clipboard_sequence_matches(Some(100), None));
+        assert!(!clipboard_sequence_matches(None, None));
     }
 
     #[test]
@@ -1626,7 +1712,7 @@ mod tests {
             ..TypingConfig::default()
         };
         let started = Instant::now();
-        assert!(write_clipboard_snapshot_with_retry(&empty, &slow_retry_typing).is_err());
+        assert!(write_clipboard_snapshot_with_retry(&empty, &slow_retry_typing, None).is_err());
         assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

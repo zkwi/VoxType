@@ -88,7 +88,7 @@ After dictating from the tray, you can open Home to recover the original transcr
 | Right Ctrl | Off | Release Right Ctrl to toggle recording when enabled |
 | Middle mouse | Off | Press the middle button to toggle recording when enabled |
 | Paste method | `Ctrl + V` | Also supports `Shift + Insert` and clipboard-only output |
-| Restore clipboard after paste | On | VoxType tries to restore previous contents, checking both clipboard sequence and text so restore is skipped only when newer data is copied |
+| Restore clipboard after paste | On | VoxType verifies the write before closing the clipboard. It checks the sequence again under the restore lock and compares text if the sequence changed or is unavailable. New or unverified content is left intact |
 | Mute system audio during recording | Off | Enable in Microphone settings to mute until recording ends |
 
 A `700ms` accidental-press guard applies right after stopping recording so a quick double press does not discard the dictation; pressing an enabled trigger after that window interrupts waiting and starts a new recording.
@@ -136,7 +136,7 @@ These are the default locations for installed builds. Existing config or stats f
 | LLM editing | Final recognition text meeting the length threshold, plus enabled reference context (compressed screenshot by default with automatic OCR fallback on text-only models, or budget-compacted OCR text in OCR mode) |
 | Manual hotword generation | Local history snippets used to extract candidates |
 
-Windows captures the screen and performs OCR locally without writing screenshots or screen text to config, logs, or stats; data is only transmitted for the active turn when enabled. Clipboard snapshots are kept only for the active paste and a short-lived in-memory cache (5-minute TTL, cleared immediately when the clipboard changes, restore is turned off, clipboard-only mode is used, or you copy manually). Both the Home transcript preview and the **Temporary recovery text** fallback shown on clipboard write failure live in session memory only—never written to logs, stats, or disk—and clear automatically on the next recording, next successful output, or manual clear.
+Windows captures the screen and performs OCR locally without writing screenshots or screen text to config, logs, or stats; data is only transmitted for the active turn when enabled. Clipboard snapshots are kept only for the active paste and a short-lived in-memory cache (automatically released after 5 minutes, or earlier when a change is detected, restore is turned off, clipboard-only mode is used, or you copy manually). Both the Home transcript preview and the **Temporary recovery text** fallback shown on clipboard write failure live in session memory only—never written to logs, stats, or disk—and clear automatically on the next recording, next successful output, or manual clear.
 
 Privacy & local data offers controls to clear recent context, hotword history, and stats. The provider manages retention of any data it has already received.
 

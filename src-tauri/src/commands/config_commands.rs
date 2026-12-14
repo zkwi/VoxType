@@ -498,6 +498,7 @@ fn config_side_effects(previous: Option<&AppConfig>, next: &AppConfig) -> Config
 }
 
 fn apply_config_side_effects(app: AppHandle, loaded: &LoadedConfig, effects: ConfigSideEffects) {
+    crate::text_output::apply_clipboard_cache_settings(&loaded.data.typing);
     hotkey::refresh_trigger_config_from(&loaded.data.triggers);
     overlay::update_config(&app, &loaded.data.ui);
     if effects.restart_hotkey {

@@ -49,6 +49,12 @@ jobs:
       - name: Run local quality suite
         run: npm run ai:check
 
+      # These tests temporarily replace clipboard contents. Never use a developer's desktop.
+      - name: Test native clipboard on disposable Windows runner
+        if: runner.environment == 'github-hosted'
+        working-directory: src-tauri
+        run: cargo test --locked --lib real_clipboard -- --ignored --nocapture --test-threads=1
+
   dependency-audit:
     name: Dependency audits
     runs-on: windows-latest
