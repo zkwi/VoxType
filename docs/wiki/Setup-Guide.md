@@ -2,7 +2,7 @@
 
 在 Windows 上首次使用 VoxType，只需允许麦克风访问，再配置一种云端语音识别服务。基础听写不需要大模型 API Key。
 
-[豆包 API Key 和接入方式](#豆包-asr-配置) · [阿里云 API Key 和 Workspace ID](#阿里云-funasr-配置) · [第一次听写](#9-第一次使用流程) · [English](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English)
+[豆包 API Key 和接入方式](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide.md#豆包-asr-配置) · [阿里云 API Key 和 Workspace ID](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide.md#阿里云-funasr-配置) · [第一次听写](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide.md#9-第一次使用流程) · [English](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English)
 
 ## 1. 安装与运行环境
 
@@ -390,8 +390,8 @@ github_repo = "zkwi/VoxType"
 
 ## 10. 下一步
 
-- 想让人名和专业术语识别得更准，可从[常用热词](#常用热词)开始。
-- 想缩短等待时间，可查看[语音输入延迟优化速查](https://github.com/zkwi/VoxType/wiki/Feature-Guide#15-延迟优化速查)。
+- 想让人名和专业术语识别得更准，可从[常用热词](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide.md#常用热词)开始。
+- 想缩短等待时间，可查看[语音输入延迟优化速查](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide.md#15-延迟优化速查)。
 - 如果快捷键没反应、录音没文字或自动粘贴失败，请查看[语音输入排障指南](https://github.com/zkwi/VoxType/wiki/Troubleshooting)。
 
 ## 11. 配置常见问题

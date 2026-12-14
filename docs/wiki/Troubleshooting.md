@@ -2,7 +2,7 @@
 
 先看故障发生在哪一步。没有开始录音时检查触发方式，录音后没有文字时检查麦克风和识别服务，首页已有结果时检查目标窗口与剪贴板。
 
-[快捷键无反应](#按-ctrl--q-没有反应) · [录音没文字](#没有识别到文字) · [识别连接测试失败](#asr-测试失败) · [没有自动粘贴](#识别成功但没有粘贴) · [English](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English)
+[快捷键无反应](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting.md#按-ctrl--q-没有反应) · [录音没文字](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting.md#没有识别到文字) · [识别连接测试失败](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting.md#asr-测试失败) · [没有自动粘贴](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting.md#识别成功但没有粘贴) · [English](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English)
 
 ## 快速检查
 

@@ -1,8 +1,8 @@
 # VoxType voice typing guide · Shortcuts, hotwords, and automatic paste
 
-Press `Ctrl + Q` once to start dictating and again to stop. If names or technical terms come out wrong, add them as [hotwords](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English#hotwords). If text takes too long to appear, try a recording with AI editing off and compare the wait.
+Press `Ctrl + Q` once to start dictating and again to stop. If names or technical terms come out wrong, add them as [hotwords](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide-English.md#hotwords). If text takes too long to appear, try a recording with AI editing off and compare the wait.
 
-[Change recording shortcuts](#3-global-triggers) · [Restore the clipboard](#6-auto-paste-and-clipboard-restore) · [Reduce latency](#15-latency-optimization) · [简体中文](https://github.com/zkwi/VoxType/wiki/Feature-Guide)
+[Change recording shortcuts](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide-English.md#3-global-triggers) · [Restore the clipboard](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide-English.md#6-auto-paste-and-clipboard-restore) · [Reduce latency](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide-English.md#15-latency-optimization) · [简体中文](https://github.com/zkwi/VoxType/wiki/Feature-Guide)
 
 ## 1. Core Workflow
 
