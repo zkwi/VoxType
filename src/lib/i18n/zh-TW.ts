@@ -69,6 +69,7 @@ export const zhTW = {
   "overlayStatusAsrConnectFailed": "連線辨識服務失敗，請檢查網路或設定。",
   "overlayStatusAsrFinalTimeout": "等待辨識結果逾時，請重試一次。",
   "overlayStatusAsrConnectionClosed": "辨識連線提前關閉，請重試一次。",
+  "overlayStatusAsrNoAudio": "未收到音訊，請檢查麥克風。",
   "overlayStatusAsrNetworkFailed": "無法連線辨識服務，請檢查網路後重試。",
   "overlayStatusAsrServiceFailed": "辨識服務傳回異常，請稍後重試。",
   "audioQualityOkTitle": "本輪錄音品質正常",
@@ -751,6 +752,11 @@ export const zhTWUserErrorDetails = {
     "title": "連線辨識服務失敗",
     "cause": "網路不可達、DNS/代理/TLS 異常，或語音辨識服務暫時不可用。",
     "action": "檢查網路、代理和防火牆後重試；如果剛修改認證資訊，請再點一次測試。"
+  },
+  "ASR_NO_AUDIO": {
+    "title": "未收到有效音訊",
+    "cause": "這次錄音沒有傳回音訊，可能是麥克風已中斷連線、選錯裝置或錄音時間太短。",
+    "action": "請確認 Windows 已允許存取麥克風，檢查輸入裝置後重新錄音。"
   },
   "ASR_NETWORK_FAILED": {
     "title": "無法連接辨識服務",

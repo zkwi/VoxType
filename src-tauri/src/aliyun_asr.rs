@@ -226,6 +226,7 @@ pub(crate) async fn recognize_stream(
     let mut pending_audio: VecDeque<Vec<u8>> = VecDeque::new();
     let mut audio_pacer = AudioSendPacer::new();
     let mut audio_input_closed = false;
+    let mut audio_packets_sent = 0_u64;
     let mut finish_task_sent = false;
     let mut final_wait_started: Option<Instant> = None;
     let final_timeout =
@@ -270,6 +271,7 @@ pub(crate) async fn recognize_stream(
                     "发送阿里云 ASR 音频",
                 )
                 .await?;
+                audio_packets_sent += 1;
                 if should_send_finish_task_after_chunk(audio_input_closed, pending_audio.is_empty())
                 {
                     send_finish_now = true;
@@ -280,6 +282,10 @@ pub(crate) async fn recognize_stream(
                     );
                 }
             } else if audio_input_closed {
+                if audio_packets_sent == 0 {
+                    close_websocket_quietly(&mut websocket).await;
+                    return Err(asr_ws::ASR_NO_AUDIO_MESSAGE.to_owned());
+                }
                 send_finish_now = true;
             }
             if send_finish_now {
@@ -299,7 +305,9 @@ pub(crate) async fn recognize_stream(
                     close_websocket_quietly(&mut websocket).await;
                     return Err("ASR session expired.".to_string());
                 }
-                app_log::info("阿里云 ASR finish-task 已发送");
+                app_log::info(format!(
+                    "阿里云 ASR finish-task 已发送: packets={audio_packets_sent}"
+                ));
             }
         }
 
@@ -766,37 +774,13 @@ fn friendly_task_failed_error(error_code: &str, error_message: &str) -> String {
     {
         return "阿里云 ASR 认证失败，请检查 API Key、Workspace ID、模型和服务权限。".to_string();
     }
-    let detail = sanitize_service_error(error_message);
-    if detail.is_empty() {
-        format!(
-            "阿里云 ASR 服务返回错误 {}。请稍后重试，或检查阿里云控制台配置。",
-            error_code
-        )
-    } else {
-        format!(
-            "阿里云 ASR 服务返回错误 {}：{}。请稍后重试，或检查阿里云控制台配置。",
-            error_code, detail
-        )
+    // 自由格式的服务端错误可能包含请求内容，只允许已知错误类别进入日志和提示。
+    match error_code {
+        "CLIENT_ERROR" | "SERVER_ERROR" | "InvalidParameter" | "Throttling" | "RequestTimeout" => {
+            format!("阿里云 ASR 服务返回错误 {error_code}。请稍后重试，或检查阿里云控制台配置。")
+        }
+        _ => "阿里云 ASR 请求失败，请稍后重试，或检查阿里云控制台配置。".to_string(),
     }
-}
-
-fn sanitize_service_error(message: &str) -> String {
-    let mut tokens = message
-        .split_whitespace()
-        .take(24)
-        .map(|token| {
-            if token.starts_with("sk-") {
-                "sk-***".to_string()
-            } else {
-                token.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    if tokens.is_empty() {
-        tokens = message.chars().take(160).collect();
-    }
-    tokens.chars().take(160).collect()
 }
 
 fn normalize_live_text(text: &str) -> String {
@@ -1084,7 +1068,17 @@ mod tests {
         assert!(!error.contains("large internal body"));
         assert!(!error.contains("debug"));
         assert!(!error.contains("sk-test-secret"));
-        assert!(error.contains("sk-***"));
+        assert!(!error.contains("verbose diagnostic body"));
+    }
+
+    #[test]
+    fn task_failed_does_not_echo_unknown_codes_or_free_text() {
+        let error = friendly_task_failed_error("custom_code_private", "模拟语音内容");
+        assert!(!error.contains("custom_code_private"));
+        assert!(!error.contains("模拟语音内容"));
+        let auth = friendly_task_failed_error("CLIENT_ERROR", "forbidden: 模拟敏感信息");
+        assert!(auth.contains("认证失败"));
+        assert!(!auth.contains("模拟敏感信息"));
     }
 
     #[test]

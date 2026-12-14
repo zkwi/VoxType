@@ -11,6 +11,8 @@ export function actionsForUserError(code?: string | null): UserErrorAction[] {
     case "ASR_FINAL_TIMEOUT":
     case "ASR_CONNECTION_CLOSED":
       return ["retry_recording", "copy_diagnostic_report"];
+    case "ASR_NO_AUDIO":
+      return ["retry_recording", "open_options"];
     case "EMPTY_TRANSCRIPT":
       return ["retry_recording"];
     case "MIC_DEVICE_NOT_FOUND":

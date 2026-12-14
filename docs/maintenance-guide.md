@@ -70,12 +70,13 @@ VoxType 的核心链路是：
 
 ## 剪贴板和后台占用
 
-剪贴板代码只在 `text_output.rs`。两条约束不要破坏：
+剪贴板读写在 `text_output.rs`，保存配置时同步缓存策略。维护时保留以下约束。
 
 - 打开剪贴板必须带本线程的属主窗口，不能退回 `OpenClipboard(NULL)`。后者会被其他传 NULL 的程序夺走，表现为读取时报“线程没有打开的剪贴板”。
 - 判断“部分格式未备份”前先排除系统能重新合成的格式，否则剪贴板里有截图时每次输入都会误报。
+- 写入和读回必须共用属主窗口。恢复时先在锁外准备内存，再在同一次打开中核对内容并写回。每轮占锁重试都重新核对。
 
-这两点各有一条会改写真实系统剪贴板的手工回归测试，默认不运行，改动剪贴板逻辑后手动执行（结束时会恢复原内容）：
+三项原生测试会临时替换系统剪贴板。默认本地测试跳过它们，GitHub 托管的临时 Windows 运行机单独串行执行。需要手工复核时，在隔离环境的 `src-tauri` 目录中运行以下命令，并确认输出没有 `skipped:`。
 
 ```powershell
 cargo test --lib real_clipboard -- --ignored --nocapture --test-threads=1
@@ -83,7 +84,7 @@ cargo test --lib real_clipboard -- --ignored --nocapture --test-threads=1
 
 VoxType 常驻托盘，窗口隐藏时 WebView 仍会运行。新增定时器、轮询或循环动画时，确认它在窗口隐藏期间会停下来；排查后台占用可直接看进程的 CPU 时间增量，空闲时应接近零。
 
-主进程自己也要看：按线程看 CPU 时间和每秒上下文切换次数，空闲时主线程应该只有个位数。托盘库 `tray-icon` 的“鼠标离开图标”定时器在上游有缺陷，可能永远不停，表现为主线程稳定在每秒两百多次切换、常驻约 0.75% 单核；`tray.rs` 在托盘图标安静 2 秒后替它停掉，并记一条 info 日志。这个规避依赖该库的窗口类名 `tray_icon_app`；定时器编号随版本变过（0.24.1 是 `6008`，0.25.1 是 `6007`），所以按 `6000-6031` 整段清理。升级 Tauri 带动 `tray-icon` 版本变化后，对照新版源码确认类名没变、定时器编号仍在这个区间内。上游对应 [tauri-apps/tray-icon#292](https://github.com/tauri-apps/tray-icon/issues/292)，修复 PR 是 [#371](https://github.com/tauri-apps/tray-icon/pull/371)；修复随 Tauri 升级进来之后把这段规避删除。
+按线程检查主进程的 CPU 时间和每秒上下文切换次数，空闲时主线程通常只有个位数。用鼠标滑过托盘图标，再移开或关闭托盘溢出区域，确认主线程恢复空闲。Tauri 2.13 引入的 `tray-icon 0.27.0` 已包含[上游定时器修复](https://docs.rs/crate/tray-icon/0.27.0/source/src/platform_impl/windows/mod.rs)，VoxType 已删除旧版清理线程和按编号停止系统定时器的逻辑。旧实现可从 Git 标签 `v0.23.1` 的 `src-tauri/src/tray.rs` 找回。
 
 日志每行带毫秒时间戳，可以直接用相邻两行相减还原各阶段耗时，例如“收到停止录音请求 → 粘贴快捷键已发送”。
 

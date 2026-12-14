@@ -70,12 +70,13 @@ Statistics store non-body metrics only. Even when recent context and automatic h
 
 ## Clipboard and background cost
 
-Clipboard code lives only in `text_output.rs`. Keep two constraints intact:
+Clipboard I/O lives in `text_output.rs`. Saving settings updates the cache policy. Keep the following constraints intact.
 
 - The clipboard must be opened with an owner window that belongs to the calling thread; do not fall back to `OpenClipboard(NULL)`. A NULL open can be taken over by any other program that also passes NULL, which surfaces as "Thread does not have a clipboard open" on the next read.
 - Before reporting "some formats were not backed up", exclude formats that Windows re-synthesizes from a captured one. Otherwise every dictation reports a false warning whenever a screenshot is on the clipboard.
+- Keep the same owner window for writing and readback. Allocate restoration buffers before opening the clipboard. Check the current content and restore within a single open operation on every retry.
 
-Each has a manual regression test that rewrites the real system clipboard and restores it afterwards. They are ignored by default; run them after touching clipboard logic:
+Three native tests temporarily replace the system clipboard. Local test runs skip them by default. CI runs them serially on disposable GitHub-hosted Windows runners. For manual verification in an isolated environment, run the following command from `src-tauri` and check the output for any `skipped:` messages.
 
 ```powershell
 cargo test --lib real_clipboard -- --ignored --nocapture --test-threads=1
@@ -83,7 +84,7 @@ cargo test --lib real_clipboard -- --ignored --nocapture --test-threads=1
 
 VoxType lives in the tray, and a hidden WebView keeps running. When adding a timer, a poll, or a looping animation, make sure it stops while the window is hidden. To check background cost, look at the CPU-time delta of the app and its WebView processes; it should be close to zero when idle.
 
-Check the main process as well: look at per-thread CPU time and context switches per second; an idle main thread should show single digits. The `tray-icon` library's "mouse left the icon" timer has an upstream defect and may never stop, which shows up as the main thread sitting at over two hundred switches per second and about 0.75% of one core. `tray.rs` stops that timer once the tray icon has been quiet for 2 seconds and writes an info log line. The workaround depends on the library's window class name `tray_icon_app`. The timer id has changed between versions (`6008` in 0.24.1, `6007` in 0.25.1), so the cleanup covers the whole `6000-6031` range. After a Tauri upgrade changes the `tray-icon` version, check the new source to confirm the class name is unchanged and the timer id is still inside that range. Upstream tracks the defect in [tauri-apps/tray-icon#292](https://github.com/tauri-apps/tray-icon/issues/292) with a fix in [#371](https://github.com/tauri-apps/tray-icon/pull/371); remove the workaround once the fix arrives through a Tauri upgrade.
+Check CPU time and context switches per thread. An idle main thread should show single-digit switches per second. Move the pointer over the tray icon, then move it away or close the overflow area and verify the main thread returns to idle. Tauri 2.13 brings in `tray-icon 0.27.0` with the [upstream timer fix](https://docs.rs/crate/tray-icon/0.27.0/source/src/platform_impl/windows/mod.rs). VoxType no longer starts a cleanup thread or stops timers by ID. The previous implementation is available in Git under `src-tauri/src/tray.rs` at `v0.23.1`.
 
 Every log line carries a millisecond timestamp, so the time between two stages (for example "stop requested" to "paste shortcut sent") is the difference between two lines.
 

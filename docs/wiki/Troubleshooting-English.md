@@ -94,7 +94,8 @@ Fix:
 
 Notes:
 
-- Empty recognition becomes a failure. It does not run polishing, paste, or successful statistics.
+- If you see **No audio received** (`ASR_NO_AUDIO`), choose **Open Options** to check the microphone. This happens if capture ends without any audio data or Doubao returns `45000002`.
+- Silent samples count as audio. If the service returns no words, VoxType reports an empty transcript. Both failures skip polishing, paste, and success statistics.
 - A microphone input-stream error also becomes a failure, so missing-frame audio does not produce low-quality recognized text.
 - Input gain defaults to `0 dB`; it only boosts the PCM sent to the selected ASR provider locally and does not save audio. Too much gain clips speech or amplifies room noise.
 - ASR no-feedback auto-stop defaults to `30` seconds and only stops through the normal grace flow when the provider returns no effective text feedback.
@@ -161,7 +162,7 @@ Suggestions:
 
 - Plain text and common rich text are usually more stable.
 - Large clipboard content may hit the snapshot size limit or the `180ms` snapshot time budget; when a single format exceeds the remaining size limit, VoxType skips only that format and keeps smaller formats so large clipboards do not stall paste.
-- If you copy new content (`Ctrl+C`) or quickly start another dictation before the restore delay completes, VoxType checks both the clipboard sequence number and current text (normalizing `\r\n` vs `\n` line endings): it skips restoring only when different text or non-text data is present, so Windows clipboard history/sync re-writing the same transcript will not block restoring your original clipboard.
+- VoxType checks the clipboard again even if you copy something with `Ctrl+C` while it waits for another app to release the clipboard. It skips restoration when text differs, is absent or cannot be read. A sync tool changing only line endings still allows restoration.
 - When the previous clipboard cannot be restored at all, VoxType shows a notice and keeps the recognized text available. When only some formats could not be backed up, it stays quiet and only writes a log entry.
 - If you often handle large images, tables, or file lists, temporarily disable clipboard restore or use clipboard-only output.
 

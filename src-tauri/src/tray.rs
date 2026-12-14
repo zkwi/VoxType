@@ -1,29 +1,12 @@
 use crate::session::SessionController;
 use crate::{app_log, config, main_window};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
 use tauri::{image::Image, AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, KillTimer};
-
 const TRAY_ID: &str = "voxtype";
-/// 托盘库 tray-icon 放托盘图标的隐藏窗口的窗口类名。这是该库的内部常量，升级 Tauri 带动 tray-icon
-/// 变化后需要复核；对不上时下面的清理只是不起作用，不会误伤别的窗口。
-const TRAY_LIBRARY_WINDOW_CLASS: &str = "tray_icon_app";
-/// tray-icon 内部编号所在的区间，它检测"鼠标离开图标"的定时器编号就在其中，而且随版本变过：
-/// 0.24.1 是 6008，0.25.1 是 6007。托盘窗口上只有这一个定时器，所以整段都停一遍，
-/// 免得库再调整编号时规避悄悄失效。
-const TRAY_LIBRARY_TIMER_IDS: std::ops::RangeInclusive<usize> = 6000..=6031;
-/// 托盘图标安静这么久之后才清理残留定时器：鼠标还在图标上移动时，库自己的离开检测照常工作。
-const TRAY_QUIET_BEFORE_TIMER_CLEANUP: Duration = Duration::from_secs(2);
-static TRAY_LAST_EVENT: Mutex<Option<Instant>> = Mutex::new(None);
-static TRAY_TIMER_CLEANUP_PENDING: AtomicBool = AtomicBool::new(false);
 const TRAY_ICON_SIZE: usize = 32;
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../icons/32x32.rgba");
 // Explorer 启动初期托盘接口偶发瞬态 E_FAIL，采用指数退避重试 5 次（1 次初试 + 4 次退避，总窗口 ~1.75s）。
@@ -84,19 +67,16 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
             EXIT_ID => request_exit(app),
             _ => {}
         })
-        .on_tray_icon_event(move |_tray, event| {
-            schedule_tray_timer_cleanup(&app_for_event);
-            match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => show_main_window(&app_for_event),
-                _ => {}
+        .on_tray_icon_event(move |_tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                ..
             }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => show_main_window(&app_for_event),
+            _ => {}
         });
     let icon = normal_tray_icon();
     builder = builder.icon(icon);
@@ -541,102 +521,6 @@ fn request_update_check(app: &AppHandle) {
     }
 }
 
-/// 托盘图标安静一段时间后，替托盘库停掉它可能残留的"鼠标离开检测"定时器。
-///
-/// tray-icon 在鼠标滑过图标时启动一个 15ms 定时器，用来判断鼠标何时离开。它只在"最近一次移动之后
-/// 的第一个节拍"检查一次位置：如果那一刻鼠标还停在图标上（比如正在点击），之后鼠标没有在图标范围内
-/// 再移动就离开了，这个定时器就再也不会停。主线程因此每秒被唤醒约 64 次，常驻约 0.75% 单核，
-/// 直到进程退出；实测从托盘打开过主窗口之后应用就处于这个状态。排查记录见 0.14.0 发布审计。
-/// 上游对应 tauri-apps/tray-icon 的 issue #292 和修复 PR #371（2026-10-01 时尚未合并，
-/// 0.25.1 里缺陷仍在）；修复随 Tauri 升级进来后删除这段规避。
-///
-/// 停掉它是安全的：定时器只在鼠标移动后的下一个节拍有用，鼠标再次滑过图标时库会重新启动它。
-fn schedule_tray_timer_cleanup(app: &AppHandle) {
-    if let Ok(mut last_event) = TRAY_LAST_EVENT.lock() {
-        *last_event = Some(Instant::now());
-    }
-    if TRAY_TIMER_CLEANUP_PENDING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        loop {
-            let since_last_event = TRAY_LAST_EVENT
-                .lock()
-                .ok()
-                .and_then(|last_event| *last_event)
-                .map(|at| at.elapsed());
-            match remaining_tray_quiet_time(since_last_event, TRAY_QUIET_BEFORE_TIMER_CLEANUP) {
-                Some(wait) => std::thread::sleep(wait),
-                None => break,
-            }
-        }
-        TRAY_TIMER_CLEANUP_PENDING.store(false, Ordering::Release);
-        // 定时器属于创建托盘窗口的主线程，只能在主线程上停。
-        if let Err(err) = app.run_on_main_thread(|| {
-            let stopped = stop_timers_on_current_thread_windows(
-                TRAY_LIBRARY_WINDOW_CLASS,
-                TRAY_LIBRARY_TIMER_IDS,
-            );
-            if stopped > 0 {
-                app_log::info("已停止托盘图标残留的鼠标离开检测定时器。");
-            }
-        }) {
-            app_log::warn(format!("清理托盘定时器失败: {}", err));
-        }
-    });
-}
-
-/// 距离"托盘图标已经安静够久"还差多久；`None` 表示现在就可以清理。
-fn remaining_tray_quiet_time(
-    since_last_event: Option<Duration>,
-    quiet: Duration,
-) -> Option<Duration> {
-    let elapsed = since_last_event?;
-    (elapsed < quiet).then(|| quiet - elapsed)
-}
-
-/// 在当前线程创建的顶层窗口里，找出窗口类名匹配的那些，停掉编号落在给定区间内的定时器；
-/// 返回实际停掉的个数。区间里不存在的编号只是停表失败，没有副作用。
-fn stop_timers_on_current_thread_windows(
-    class_name: &str,
-    timer_ids: std::ops::RangeInclusive<usize>,
-) -> usize {
-    struct Request<'a> {
-        class_name: &'a str,
-        timer_ids: std::ops::RangeInclusive<usize>,
-        stopped: usize,
-    }
-
-    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let request = unsafe { &mut *(lparam.0 as *mut Request<'_>) };
-        let mut buffer = [0u16; 64];
-        let length = unsafe { GetClassNameW(hwnd, &mut buffer) }.max(0) as usize;
-        if String::from_utf16_lossy(&buffer[..length]) == request.class_name {
-            for timer_id in request.timer_ids.clone() {
-                if unsafe { KillTimer(Some(hwnd), timer_id) }.is_ok() {
-                    request.stopped += 1;
-                }
-            }
-        }
-        BOOL(1)
-    }
-
-    let mut request = Request {
-        class_name,
-        timer_ids,
-        stopped: 0,
-    };
-    unsafe {
-        let _ = EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(visit),
-            LPARAM(&mut request as *mut Request<'_> as isize),
-        );
-    }
-    request.stopped
-}
-
 fn normal_tray_icon() -> Image<'static> {
     Image::new(TRAY_ICON_RGBA, TRAY_ICON_SIZE as u32, TRAY_ICON_SIZE as u32)
 }
@@ -687,124 +571,12 @@ fn paint_status_dot(rgba: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        active_tray_icon_rgba, is_transient_tray_error, remaining_tray_quiet_time,
-        retry_transient_tray_update_with_sleep, should_apply_tray_language,
-        stop_timers_on_current_thread_windows, transition_tray_active, tray_labels, tray_tooltip,
-        TrayRetryOutcome, TRAY_ICON_SIZE, TRAY_LIBRARY_TIMER_IDS,
-        TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
+        active_tray_icon_rgba, is_transient_tray_error, retry_transient_tray_update_with_sleep,
+        should_apply_tray_language, transition_tray_active, tray_labels, tray_tooltip,
+        TrayRetryOutcome, TRAY_ICON_SIZE, TRAY_TRANSIENT_UPDATE_RETRY_DELAYS_MS,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-    use windows::core::w;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, GetClassNameW, PeekMessageW, SetTimer,
-        MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    };
-
-    #[test]
-    fn tray_timer_cleanup_waits_for_the_icon_to_go_quiet() {
-        let quiet = Duration::from_secs(2);
-        // 刚收到过托盘事件：等满剩下的时间再清理。
-        assert_eq!(
-            remaining_tray_quiet_time(Some(Duration::from_millis(500)), quiet),
-            Some(Duration::from_millis(1500))
-        );
-        assert_eq!(remaining_tray_quiet_time(Some(quiet), quiet), None);
-        assert_eq!(
-            remaining_tray_quiet_time(Some(Duration::from_secs(5)), quiet),
-            None
-        );
-        assert_eq!(remaining_tray_quiet_time(None, quiet), None);
-    }
-
-    static TEST_TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
-
-    unsafe extern "system" fn count_tick(_: HWND, _: u32, _: usize, _: u32) {
-        TEST_TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn pump_messages_for(duration: Duration) {
-        let deadline = Instant::now() + duration;
-        let mut message = MSG::default();
-        while Instant::now() < deadline {
-            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-                unsafe { DispatchMessageW(&message) };
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    #[test]
-    fn stops_a_running_timer_on_matching_windows_of_this_thread() {
-        const TIMER_ID: usize = 4242;
-        // 隐藏的顶层窗口，和托盘库的托盘窗口是同一种形态（不是 message-only，线程窗口枚举能找到）。
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!(""),
-                WINDOW_STYLE(0),
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
-        .expect("create hidden window");
-        let mut buffer = [0u16; 64];
-        let length = unsafe { GetClassNameW(hwnd, &mut buffer) } as usize;
-        let class_name = String::from_utf16_lossy(&buffer[..length]);
-
-        assert_ne!(
-            unsafe { SetTimer(Some(hwnd), TIMER_ID, 15, Some(count_tick)) },
-            0
-        );
-        pump_messages_for(Duration::from_millis(150));
-        assert!(
-            TEST_TIMER_TICKS.load(Ordering::SeqCst) > 0,
-            "timer should be ticking before the cleanup"
-        );
-
-        // 定时器编号落在区间中间：库调整编号时，只要还在区间内就照样能停掉。
-        let timer_ids = TIMER_ID - 3..=TIMER_ID + 3;
-        // 窗口类名对不上的窗口不受影响。
-        assert_eq!(
-            stop_timers_on_current_thread_windows("no_such_class", timer_ids.clone()),
-            0
-        );
-        // 区间不包含这个编号时也不受影响。
-        assert_eq!(
-            stop_timers_on_current_thread_windows(&class_name, TIMER_ID + 1..=TIMER_ID + 3),
-            0
-        );
-        assert_eq!(
-            stop_timers_on_current_thread_windows(&class_name, timer_ids.clone()),
-            1
-        );
-
-        TEST_TIMER_TICKS.store(0, Ordering::SeqCst);
-        pump_messages_for(Duration::from_millis(150));
-        assert_eq!(TEST_TIMER_TICKS.load(Ordering::SeqCst), 0);
-        // 定时器已经不在时再清理一次，什么都不做。
-        assert_eq!(
-            stop_timers_on_current_thread_windows(&class_name, timer_ids),
-            0
-        );
-
-        unsafe { DestroyWindow(hwnd) }.expect("destroy window");
-    }
-
-    #[test]
-    fn tray_timer_id_range_covers_the_known_library_versions() {
-        // tray-icon 0.24.1 用 6008，0.25.1 用 6007；两者都必须落在清理区间里。
-        assert!(TRAY_LIBRARY_TIMER_IDS.contains(&6008));
-        assert!(TRAY_LIBRARY_TIMER_IDS.contains(&6007));
-    }
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     #[test]
     fn tray_labels_follow_selected_language() {

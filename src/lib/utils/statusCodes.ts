@@ -24,6 +24,7 @@ const overlayStatusKeys: Record<string, CopyKey | undefined> = {
   ASR_CONNECT_FAILED: "overlayStatusAsrConnectFailed",
   ASR_FINAL_TIMEOUT: "overlayStatusAsrFinalTimeout",
   ASR_CONNECTION_CLOSED: "overlayStatusAsrConnectionClosed",
+  ASR_NO_AUDIO: "overlayStatusAsrNoAudio",
   ASR_NETWORK_FAILED: "overlayStatusAsrNetworkFailed",
   ASR_SERVICE_FAILED: "overlayStatusAsrServiceFailed",
 };
