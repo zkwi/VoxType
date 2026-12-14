@@ -94,7 +94,8 @@ Fix:
 
 Notes:
 
-- Empty recognition becomes a failure. It does not run polishing, paste, or successful statistics.
+- If you see **No audio received** (`ASR_NO_AUDIO`), choose **Open Options** to check the microphone. This happens if capture ends without any audio data or Doubao returns `45000002`.
+- Silent samples count as audio. If the service returns no words, VoxType reports an empty transcript. Both failures skip polishing, paste, and success statistics.
 - A microphone input-stream error also becomes a failure, so missing-frame audio does not produce low-quality recognized text.
 - Input gain defaults to `0 dB`; it only boosts the PCM sent to the selected ASR provider locally and does not save audio. Too much gain clips speech or amplifies room noise.
 - ASR no-feedback auto-stop defaults to `30` seconds and only stops through the normal grace flow when the provider returns no effective text feedback.

@@ -55,7 +55,12 @@ impl PartialTextLimiter {
 
     pub(crate) fn emit_or_defer(&mut self, text: &str) -> Option<String> {
         let text = text.trim();
-        if text.is_empty() || text == self.last_text {
+        if text == self.last_text {
+            // 节流窗口内 A → B → A 时，B 已被撤回，不能在下一个节拍再显示。
+            self.pending_text = None;
+            return None;
+        }
+        if text.is_empty() {
             return None;
         }
         if self.can_emit_now() {
@@ -142,6 +147,16 @@ mod tests {
             Some("第一段第二段")
         );
         assert!(limiter.pending_text.is_none());
+    }
+
+    #[test]
+    fn reverted_caption_cancels_pending_update() {
+        let mut limiter = PartialTextLimiter::new();
+        assert_eq!(limiter.emit_or_defer("第一版").as_deref(), Some("第一版"));
+        assert!(limiter.emit_or_defer("临时改写").is_none());
+        assert!(limiter.emit_or_defer("第一版").is_none());
+        limiter.last_emit_at = Some(Instant::now() - PARTIAL_TEXT_MIN_INTERVAL);
+        assert!(limiter.emit_pending_if_ready().is_none());
     }
 
     #[test]

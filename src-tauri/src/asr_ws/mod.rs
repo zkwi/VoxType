@@ -13,6 +13,7 @@ pub(crate) use audio_stream::{
     send_pace_for_queue, websocket_response_poll_timeout, AudioSendPacer,
 };
 pub(crate) use connection::test_doubao_connection;
+pub(crate) use errors::ASR_NO_AUDIO_MESSAGE;
 pub use output::AsrFinalText;
 pub(crate) use partial_text::{emit_partial_text, LiveCaptionBuffer, PartialTextLimiter};
 pub(crate) use session::{

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { actionsForUserError } from "./errorActions";
 import { copy, userErrorDetails, type Language } from "$lib/i18n";
 import { busyPhaseHintKey } from "$lib/app/VoxTypeController.svelte";
 import {
@@ -29,6 +30,17 @@ describe("localized status codes", () => {
     expect(overlayStatusText("ASR_NETWORK_FAILED", "fallback", t)).toBe("translated:overlayStatusAsrNetworkFailed");
     expect(overlayStatusText("ASR_SERVICE_FAILED", "fallback", t)).toBe("translated:overlayStatusAsrServiceFailed");
     expect(overlayStatusText("future_state", "fallback", t)).toBe("fallback");
+  });
+
+  it("offers microphone checks and a retry when no audio arrived", () => {
+    expect(actionsForUserError("ASR_NO_AUDIO")).toEqual(["retry_recording", "open_options"]);
+    expect(actionsForUserError("EMPTY_TRANSCRIPT")).toEqual(["retry_recording"]);
+    for (const language of ["zh-CN", "zh-TW", "en"] as const) {
+      const message = overlayStatusText("ASR_NO_AUDIO", "fallback", key => copy[language][key]);
+      expect(message).toBe(copy[language].overlayStatusAsrNoAudio);
+      expect(message).not.toBe(copy[language].overlayStatusAsrNetworkFailed);
+      expect(userErrorDetails[language].ASR_NO_AUDIO.action).toMatch(/麦克风|麥克風|microphone/);
+    }
   });
 
   it("uses the fallback when a payload does not carry a status code", () => {

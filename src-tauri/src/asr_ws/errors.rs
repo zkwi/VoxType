@@ -1,11 +1,16 @@
 pub(super) const ASR_CONNECT_TIMEOUT_MESSAGE: &str = "连接豆包 ASR 超时，请检查网络或代理后重试。";
+pub(crate) const ASR_NO_AUDIO_MESSAGE: &str = "本轮没有采集到音频，请检查麦克风输入设备并重试。";
+const DOUBAO_NO_AUDIO_MESSAGE: &str =
+    "豆包 ASR 未收到有效音频数据（错误码 45000002）。请检查麦克风输入设备并重试。";
 pub(super) const ASR_FINAL_TIMEOUT_MESSAGE: &str = "等待豆包 ASR 最终结果超时，请检查网络后重试。";
 pub(super) const ASR_CONNECTION_CLOSED_MESSAGE: &str =
     "豆包 ASR 连接已结束，但未返回完整最终结果。请重试，或检查网络稳定性。";
 
 pub(super) fn classify_asr_error(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
-    if error == ASR_CONNECT_TIMEOUT_MESSAGE
+    if error == ASR_NO_AUDIO_MESSAGE || error == DOUBAO_NO_AUDIO_MESSAGE {
+        "ASR_NO_AUDIO"
+    } else if error == ASR_CONNECT_TIMEOUT_MESSAGE
         || error == crate::aliyun_asr::ALIYUN_CONNECT_TIMEOUT_MESSAGE
     {
         "ASR_CONNECT_TIMEOUT"
@@ -92,10 +97,7 @@ pub(super) fn friendly_asr_service_error(code: i32) -> String {
         45_000_001 => {
             "豆包 ASR 请求参数无效（错误码 45000001）。请检查请求参数或语种配置后重试。".to_string()
         }
-        45_000_002 => {
-            "豆包 ASR 未收到有效音频数据（错误码 45000002）。请检查麦克风输入设备并重试。"
-                .to_string()
-        }
+        45_000_002 => DOUBAO_NO_AUDIO_MESSAGE.to_string(),
         45_000_081 => {
             "豆包 ASR 等待音频数据包超时（错误码 45000081）。请检查网络连接后重试。".to_string()
         }
@@ -166,10 +168,20 @@ mod tests {
     }
 
     #[test]
+    fn no_audio_is_distinct_from_network_failures_and_empty_transcripts() {
+        assert_eq!(
+            classify_asr_error(super::ASR_NO_AUDIO_MESSAGE),
+            "ASR_NO_AUDIO"
+        );
+        let message = friendly_asr_service_error(45_000_002);
+        assert!(message.contains("45000002"));
+        assert_eq!(classify_asr_error(&message), "ASR_NO_AUDIO");
+    }
+
+    #[test]
     fn doubao_4500xxxx_business_codes_do_not_misclassify_as_auth_missing() {
         for (code, expected_hint) in [
             (45_000_001, "请求参数无效"),
-            (45_000_002, "未收到有效音频"),
             (45_000_081, "数据包超时"),
             (45_000_151, "音频格式不受支持"),
             (45_000_999, "请求失败"),

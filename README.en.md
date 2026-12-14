@@ -54,6 +54,7 @@ See the troubleshooting guide for installation, permissions, or connection issue
 | Home says setup is required | Fill in and test the current provider's credentials in Speech & Polishing |
 | Interim text appears in the caption | Keep speaking and wait for final output after stopping |
 | The caption reports a microphone startup failure | Check Windows permissions or the input device, then retry |
+| No audio received | On Home, select **Open Options** to check the input device. Check microphone access in Windows and try again. |
 | VoxType says it copied the text | Press `Ctrl + V` if the target app did not paste it |
 | Clipboard write or paste fails | Open Home's **Temporary recovery text** card to retry **Copy text** or expand and copy manually |
 

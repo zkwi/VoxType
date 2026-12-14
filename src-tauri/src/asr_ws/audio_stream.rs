@@ -101,6 +101,10 @@ impl AsrAudioQueue {
         self.pending_packets.is_empty()
     }
 
+    pub(super) fn has_real_audio(&self) -> bool {
+        self.real_audio_seen
+    }
+
     /// 取出一包后调用：按剩余积压决定下一包的发送节奏。
     pub(super) fn send_pace(&self) -> SendPace {
         send_pace_for_queue(self.closed, self.pending_packets.len())
@@ -301,9 +305,21 @@ mod tests {
         let config = AppConfig::default();
         let mut queue = AsrAudioQueue::new(&config);
 
+        queue.push_real_audio(Vec::new());
         queue.close_input();
 
+        assert!(!queue.has_real_audio());
         assert!(queue.pop_front().is_none());
+    }
+
+    #[test]
+    fn a_drained_queue_still_remembers_real_audio_even_when_silent() {
+        let mut queue = AsrAudioQueue::new(&AppConfig::default());
+        queue.push_real_audio(vec![0; asr_pcm_bytes_for_ms(150) as usize]);
+        assert!(queue.pop_front().is_some());
+        queue.close_input();
+        assert!(queue.is_empty());
+        assert!(queue.has_real_audio());
     }
 
     #[test]

@@ -173,6 +173,7 @@ export function settingsPanelForError(message: string, code?: string | null) {
   if (
     code === "MIC_DEVICE_NOT_FOUND" ||
     code === "MIC_START_FAILED" ||
+    code === "ASR_NO_AUDIO" ||
     code === "MIC_STREAM_FAILED" ||
     (!code && (message.includes("麦克风") || message.includes("麥克風") || message.toLowerCase().includes("microphone")))
   ) {

@@ -151,6 +151,12 @@ pub(crate) async fn run_doubao_websocket_session(
     loop {
         abort_if_stale_generation(&session, generation, &mut websocket, "豆包").await?;
 
+        if should_finish_final_packet_settle(
+            final_packet_settle_started.map(|started| started.elapsed()),
+        ) {
+            break;
+        }
+
         if !audio_finished {
             if !audio_input_closed {
                 loop {
@@ -160,6 +166,10 @@ pub(crate) async fn run_doubao_websocket_session(
                         Err(TryRecvError::Disconnected) => {
                             audio_input_closed = true;
                             pending_audio.close_input();
+                            if !pending_audio.has_real_audio() {
+                                close_websocket_quietly(&mut websocket).await;
+                                return Err(super::errors::ASR_NO_AUDIO_MESSAGE.to_string());
+                            }
                             audio_pacer.clamp_for_tail_flush();
                             end_packet_pending = true;
                             break;
@@ -197,7 +207,7 @@ pub(crate) async fn run_doubao_websocket_session(
                             close_websocket_quietly(&mut websocket).await;
                             return Err("ASR session expired.".to_string());
                         }
-                        app_log::info("ASR 最后一包音频已发送");
+                        app_log::info(format!("ASR 最后一包音频已发送: packets={}", seq - 1));
                     } else {
                         audio_pacer.mark_sent_bytes(chunk.len(), pending_audio.send_pace());
                     }
@@ -226,7 +236,7 @@ pub(crate) async fn run_doubao_websocket_session(
                         close_websocket_quietly(&mut websocket).await;
                         return Err("ASR session expired.".to_string());
                     }
-                    app_log::info("ASR 音频结束包已发送");
+                    app_log::info(format!("ASR 音频结束包已发送: packets={}", seq - 2));
                 }
             }
         }
@@ -238,18 +248,18 @@ pub(crate) async fn run_doubao_websocket_session(
                 abort_if_stale_generation(&session, generation, &mut websocket, "豆包").await?;
                 let parsed = protocol::parse_response(&data)?;
                 if !is_success_code(parsed.code) {
-                    app_log::warn(format!(
-                        "豆包 ASR 服务端返回错误: code={}, summary={}",
-                        parsed.code,
-                        summarize_service_error_payload(parsed.payload_msg.as_ref())
-                    ));
+                    // 服务端自由文本可能回显请求中的正文、上下文或认证字段。
+                    app_log::warn(format!("豆包 ASR 服务端返回错误: code={}", parsed.code));
                     return Err(friendly_asr_service_error(parsed.code));
+                }
+                if !accept_recognition_packet(final_packet_text.is_some(), parsed.is_last_package) {
+                    // 已进入收尾，迟到的中间包既不能改写文本和分句，也不能延长等待。
+                    continue;
                 }
                 let packet_text =
                     normalize_live_text(&asr::extract_display_text(parsed.payload_msg.as_ref()));
                 let final_packet_candidate =
                     normalize_live_text(&asr::extract_final_text(parsed.payload_msg.as_ref()));
-                let settling_after_final = final_packet_settle_started.is_some();
                 let live_packet_text_seen = !packet_text.is_empty();
                 let display_changed = has_changed_non_empty_text(&packet_text, &display_text);
                 let mut definite_feedback_seen = false;
@@ -266,38 +276,22 @@ pub(crate) async fn run_doubao_websocket_session(
                 if final_changed {
                     last_final_candidate = final_packet_candidate.clone();
                 }
-                let mut final_update_seen = false;
                 for segment in asr::extract_definite_segments(parsed.payload_msg.as_ref()) {
-                    let segment_has_text = !segment.text.trim().is_empty();
-                    if upsert_definite_segment(&mut definitive_segments, segment) {
-                        if segment_has_text {
-                            definite_feedback_seen = true;
-                        }
-                        final_update_seen = true;
-                        definitive_segments.sort_by_key(|item| (item.start_time, item.end_time));
-                        let text = definitive_segments
-                            .iter()
-                            .map(|item| item.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("");
-                        if !live_packet_text_seen && !text.trim().is_empty() {
-                            let normalized =
-                                asr::normalize_final_text(&text, remove_trailing_period);
-                            if let Some(caption) = live_caption.update(&normalized) {
-                                if let Some(text) = partial_limiter.emit_or_defer(&caption) {
-                                    emit_partial_text(&app, &text);
-                                }
-                            }
-                        }
-                    }
+                    definite_feedback_seen |=
+                        upsert_definite_segment(&mut definitive_segments, segment);
                 }
-                if settling_after_final {
-                    if !final_packet_candidate.is_empty() {
-                        final_packet_text = Some(final_packet_candidate.clone());
-                        final_update_seen = true;
-                    }
-                    if final_update_seen {
-                        final_packet_settle_started = Some(Instant::now());
+                // 一个响应可能同时修订多条分句。只有缺少整段字幕时才拼一次候选文本。
+                if definite_feedback_seen && !live_packet_text_seen {
+                    definitive_segments.sort_by_key(|item| (item.start_time, item.end_time));
+                    let text: String = definitive_segments
+                        .iter()
+                        .map(|item| item.text.as_str())
+                        .collect();
+                    let normalized = asr::normalize_final_text(&text, remove_trailing_period);
+                    if let Some(caption) = live_caption.update(&normalized) {
+                        if let Some(text) = partial_limiter.emit_or_defer(&caption) {
+                            emit_partial_text(&app, &text);
+                        }
                     }
                 }
                 let effective_feedback_seen = doubao_packet_has_effective_feedback(
@@ -306,7 +300,8 @@ pub(crate) async fn run_doubao_websocket_session(
                     definite_feedback_seen,
                 );
                 if parsed.is_last_package
-                    && update_final_packet_text(&mut final_packet_text, final_packet_candidate)
+                    && (update_final_packet_text(&mut final_packet_text, final_packet_candidate)
+                        || definite_feedback_seen)
                 {
                     final_packet_settle_started = Some(Instant::now());
                 }
@@ -338,11 +333,6 @@ pub(crate) async fn run_doubao_websocket_session(
             close_websocket_quietly(&mut websocket).await;
             return Err(ASR_FINAL_TIMEOUT_MESSAGE.to_string());
         }
-        if should_finish_final_packet_settle(
-            final_packet_settle_started.map(|started| started.elapsed()),
-        ) {
-            break;
-        }
     }
 
     if final_packet_text.is_none() {
@@ -357,11 +347,15 @@ pub(crate) async fn run_doubao_websocket_session(
     )
 }
 
+fn accept_recognition_packet(final_received: bool, is_last_package: bool) -> bool {
+    !final_received || is_last_package
+}
+
 /// 记录豆包最终包文本：首次收到最终包（即使为空，保持空识别失败态）或后续收到非空修正时更新；
 /// 避免 settle 窗口内尾随的空 `is_last_package` 确认包覆盖此前已收到的非空最终文本，
 /// 返回是否发生了有效更新（未更新时不重置 settle 计时器）。
 fn update_final_packet_text(current: &mut Option<String>, incoming: String) -> bool {
-    if current.is_none() || !incoming.trim().is_empty() {
+    if current.is_none() || (!incoming.trim().is_empty() && current.as_ref() != Some(&incoming)) {
         *current = Some(incoming);
         true
     } else {
@@ -381,48 +375,11 @@ fn doubao_packet_has_effective_feedback(
     display_changed || final_changed || definite_feedback_seen
 }
 
-/// 仅提取豆包服务端错误包中的非正文元数据字段并脱敏，禁止输出识别正文、热词或密钥。
-fn summarize_service_error_payload(payload_msg: Option<&serde_json::Value>) -> String {
-    let Some(payload) = payload_msg else {
-        return "none".to_string();
-    };
-    let raw = payload
-        .get("error")
-        .or_else(|| payload.get("message"))
-        .or_else(|| payload.get("msg"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if raw.is_empty() {
-        return "none".to_string();
-    }
-    let sanitized = raw
-        .split_whitespace()
-        .take(20)
-        .map(|token| {
-            let lower = token.to_ascii_lowercase();
-            if lower.starts_with("sk-")
-                || lower.contains("apikey")
-                || lower.contains("api_key")
-                || lower.contains("token=")
-                || lower.contains("secret")
-            {
-                "[REDACTED]"
-            } else {
-                token
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    sanitized.chars().take(120).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        abort_if_stale_generation, doubao_packet_has_effective_feedback,
-        has_changed_non_empty_text, send_ws_message_with_timeout, summarize_service_error_payload,
-        update_final_packet_text,
+        abort_if_stale_generation, accept_recognition_packet, doubao_packet_has_effective_feedback,
+        has_changed_non_empty_text, send_ws_message_with_timeout, update_final_packet_text,
     };
     use crate::session::SessionController;
     use futures_util::Sink;
@@ -545,26 +502,32 @@ mod tests {
     }
 
     #[test]
-    fn service_error_payload_summary_redacts_secrets_and_ignores_transcript_fields() {
-        let payload = serde_json::json!({
-            "error": "invalid request with sk-live-secret and api_key=abc123",
-            "result": { "text": "绝不能写入日志的识别正文" }
-        });
-        let summary = summarize_service_error_payload(Some(&payload));
-        assert!(summary.contains("invalid request"));
-        assert!(summary.contains("[REDACTED]"));
-        assert!(!summary.contains("sk-live-secret"));
-        assert!(!summary.contains("abc123"));
-        assert!(!summary.contains("绝不能写入日志的识别正文"));
-
-        let transcript_only = serde_json::json!({
-            "result": { "text": "仅含正文不含错误字段" }
-        });
-        assert_eq!(
-            summarize_service_error_payload(Some(&transcript_only)),
-            "none"
-        );
-        assert_eq!(summarize_service_error_payload(None), "none");
+    fn settle_accepts_final_corrections_only_and_ignores_duplicate_acks() {
+        let mut final_text = None;
+        let mut resets = 0;
+        for (is_last, text) in [
+            (false, "实时字幕"),
+            (true, "已确认"),
+            (false, "迟到的中间结果"),
+            (true, "已确认"),
+            (true, ""),
+        ] {
+            if !accept_recognition_packet(final_text.is_some(), is_last) {
+                continue;
+            }
+            if is_last && update_final_packet_text(&mut final_text, text.to_owned()) {
+                resets += 1;
+            }
+        }
+        assert!(accept_recognition_packet(false, false));
+        assert!(!accept_recognition_packet(true, false));
+        assert!(accept_recognition_packet(true, true));
+        assert_eq!(final_text.as_deref(), Some("已确认"));
+        assert_eq!(resets, 1);
+        assert!(update_final_packet_text(
+            &mut final_text,
+            "已确认补尾".into()
+        ));
     }
 
     #[test]

@@ -40,6 +40,8 @@ describe("app routing", () => {
   it("opens the most relevant settings panel for an error", () => {
     expect(shouldOpenSettingsForError("", "MIC_DEVICE_NOT_FOUND")).toBe(true);
     expect(settingsPanelForError("", "MIC_DEVICE_NOT_FOUND")).toBe("settings-audio");
+    expect(settingsPanelForError("", "ASR_NO_AUDIO")).toBe("settings-audio");
+    expect(shouldOpenSettingsForError("", "ASR_NO_AUDIO")).toBe(false);
     expect(settingsPanelForError("大模型 Base URL 不完整")).toBe("settings-llm-api");
     expect(settingsPanelForError("ASR 未配置")).toBe("settings-auth");
   });

@@ -1414,9 +1414,12 @@ export function createVoxTypeController() {
       case "open_api_config":
         settingsNav.scrollToSettingsPanel("settings-auth");
         break;
-      case "open_options":
-        settingsNav.selectSection("Options");
+      case "open_options": {
+        const panel = settingsPanelForError(statusMessage, sessionErrorCode);
+        if (panel === "settings-audio") settingsNav.scrollToSettingsPanel(panel);
+        else settingsNav.selectSection("Options");
         break;
+      }
       case "open_setup_guide":
         void openSetupGuide();
         break;

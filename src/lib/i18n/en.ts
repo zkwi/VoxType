@@ -69,6 +69,7 @@ export const en = {
   "overlayStatusAsrConnectFailed": "Connection failed. Check network or keys.",
   "overlayStatusAsrFinalTimeout": "Recognition timed out. Try again.",
   "overlayStatusAsrConnectionClosed": "Connection closed early. Try again.",
+  "overlayStatusAsrNoAudio": "No audio. Check your microphone and try again.",
   "overlayStatusAsrNetworkFailed": "Cannot reach speech service. Check network.",
   "overlayStatusAsrServiceFailed": "Speech service error. Try again later.",
   "audioQualityOkTitle": "Latest recording quality looks normal",
@@ -751,6 +752,11 @@ export const enUserErrorDetails = {
     "title": "Recognition connection failed",
     "cause": "The network may be unreachable, DNS/proxy/TLS may have failed, or the speech recognition service may be temporarily unavailable.",
     "action": "Check the network, proxy, and firewall, then retry. If you just changed credentials, run Test again."
+  },
+  "ASR_NO_AUDIO": {
+    "title": "No audio received",
+    "cause": "The microphone may be disconnected, the wrong input device may be selected, or the recording may have been too short.",
+    "action": "Check microphone access in Windows and the selected input device, then record again."
   },
   "ASR_NETWORK_FAILED": {
     "title": "Cannot reach recognition service",

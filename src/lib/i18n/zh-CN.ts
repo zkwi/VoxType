@@ -68,6 +68,7 @@ export const zhCN = {
   "overlayStatusAsrConnectFailed": "连接识别服务失败，请检查网络或配置。",
   "overlayStatusAsrFinalTimeout": "等待识别结果超时，请重试一次。",
   "overlayStatusAsrConnectionClosed": "识别连接提前关闭，请重试一次。",
+  "overlayStatusAsrNoAudio": "未收到音频，请检查麦克风后重试。",
   "overlayStatusAsrNetworkFailed": "无法连接识别服务，请检查网络后重试。",
   "overlayStatusAsrServiceFailed": "识别服务返回异常，请稍后重试。",
   "audioQualityOkTitle": "本轮录音质量正常",
@@ -750,6 +751,11 @@ export const zhCNUserErrorDetails = {
     "title": "连接识别服务失败",
     "cause": "网络不可达、DNS/代理/TLS 异常，或语音识别服务暂时不可用。",
     "action": "检查网络、代理和防火墙后重试；如果刚修改认证信息，请再点一次测试。"
+  },
+  "ASR_NO_AUDIO": {
+    "title": "未收到有效音频",
+    "cause": "本次录音没有传回音频，可能是麦克风断开、设备选错或录音过短。",
+    "action": "请确认 Windows 已允许访问麦克风，检查输入设备后重新录音。"
   },
   "ASR_NETWORK_FAILED": {
     "title": "无法连接识别服务",
