@@ -1,18 +1,12 @@
-# 声写 VoxType 用户配置指南：Windows 语音输入、可选 ASR 与 LLM 润色
+# 声写 VoxType 安装与配置指南 · 豆包 ASR 和阿里云百炼 FunASR
 
-本页面是 GitHub Wiki `Setup-Guide` 的仓库内草稿镜像，用于避免线上 Wiki 与仓库文档长期漂移。更新线上 Wiki 时，应同步检查本文件。
+在 Windows 上首次使用 VoxType，只需允许麦克风访问，再配置一种云端语音识别服务。基础听写不需要大模型 API Key。
 
-这份指南面向第一次安装和日常使用 VoxType 的用户，覆盖 Windows 语音输入、语音转文字、豆包流式 ASR 或阿里云 FunASR、可选 OpenAI 兼容大模型润色、自动粘贴、剪贴板恢复、热词和排障。建议先完成“能用”的最小配置，再按需开启输出质量、触发方式、字幕、更新和高级隐私功能。
-
-English version: [User Configuration Guide](Setup-Guide-English)
+[豆包 API Key 和接入方式](#豆包-asr-配置) · [阿里云 API Key 和 Workspace ID](#阿里云-funasr-配置) · [第一次听写](#9-第一次使用流程) · [English](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English)
 
 ## 1. 安装与运行环境
 
-VoxType 仅面向 Windows 10/11。
-
-推荐从 GitHub Release 下载 Windows 安装包：
-
-<https://github.com/zkwi/VoxType/releases>
+在 Windows 10 或 11 上，打开 [VoxType 最新版本](https://github.com/zkwi/VoxType/releases/latest)，从 **Assets** 下载并运行 `VoxType_*_x64-setup.exe`。如果只想先了解功能，可查看[界面截图和使用说明](https://github.com/zkwi/VoxType#readme)。
 
 安装版会内置 Microsoft Edge WebView2 Bootstrapper。干净电脑缺少 WebView2 Runtime 时，安装器会自动安装运行时。
 
@@ -392,12 +386,13 @@ github_repo = "zkwi/VoxType"
 4. 回到首页，把光标放到目标输入框。
 5. 按 `Ctrl + Q` 开始录音，再按一次停止录音；ASR 无反馈自动停止默认 30 秒，需要更长等待或关闭时可在「常规与快捷键」页设置。
 6. 等待最终识别和可选润色完成。
-7. 如果目标输入框没有出现文字，按 `Ctrl + V` 手动粘贴。
+7. 如果输入框没有文字，先在首页确认识别结果。需要手动粘贴时，先复制该结果，再按 `Ctrl + V`，避免误粘贴已恢复的旧内容。
 
 ## 10. 下一步
 
-- 想提升识别准确率：阅读 [功能特性与使用优化](Feature-Guide) 的“词库与上下文”部分。
-- 粘贴失败、快捷键无反应、更新异常：阅读 [常见问题与排障](Troubleshooting)。
+- 想让人名和专业术语识别得更准，可从[常用热词](#常用热词)开始。
+- 想缩短等待时间，可查看[语音输入延迟优化速查](https://github.com/zkwi/VoxType/wiki/Feature-Guide#15-延迟优化速查)。
+- 如果快捷键没反应、录音没文字或自动粘贴失败，请查看[语音输入排障指南](https://github.com/zkwi/VoxType/wiki/Troubleshooting)。
 
 ## 11. 配置常见问题
 

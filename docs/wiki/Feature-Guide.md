@@ -1,10 +1,8 @@
-# Windows 语音输入功能特性与使用优化
+# 声写 VoxType 使用指南 · 快捷键、热词与自动粘贴
 
-本页面是 GitHub Wiki `Feature-Guide` 的仓库内草稿镜像，用于避免线上 Wiki 与仓库文档长期漂移。
+日常听写时，按 `Ctrl + Q` 开始录音，再按一次结束。人名或术语容易识别错时，先添加[常用热词](https://github.com/zkwi/VoxType/wiki/Setup-Guide#常用热词)。如果停录后等待太久，可以先试一次关闭润色的听写，比较两次的等待时间。
 
-本页说明 VoxType 的 Windows 语音输入、语音转文字、可选 ASR 服务、自动粘贴、剪贴板恢复和可选 LLM 润色能力。它不是配置字段大全，而是帮助用户理解“为什么这样设计”和“怎样用得更稳、更快”。
-
-English version: [Features and Usage Optimization](Feature-Guide-English)
+[更改录音快捷键](#3-全局触发) · [粘贴与剪贴板恢复](#6-自动输入与剪贴板恢复) · [缩短听写延迟](#15-延迟优化速查) · [English](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English)
 
 ## 1. 核心工作流
 

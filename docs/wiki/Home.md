@@ -1,81 +1,53 @@
-# VoxType Wiki - Rust/Tauri Windows AI Voice Typing App
+# 声写 VoxType 使用指南 · Voice typing for Windows
 
-本页面是 GitHub Wiki `Home` 的仓库内草稿镜像，用于避免线上 Wiki 与仓库文档长期漂移。
+声写 VoxType 是开源的 Windows 10/11 语音输入工具。把光标放在聊天框、文档或编辑器里，按 `Ctrl + Q` 开始听写，再按一次，VoxType 会将最终识别结果粘贴到光标处。
 
-VoxType is a lightweight Rust/Tauri Windows desktop AI voice typing, dictation, and speech-to-text app. Put the cursor in any input box, press the global shortcut, speak, and VoxType will transcribe your voice with the selected ASR provider, optionally polish the result with an OpenAI-compatible LLM, copy it to the clipboard, paste it into the active field, and restore the previous clipboard when possible.
+VoxType turns speech into text in Windows apps. Press `Ctrl + Q` to start dictating, then press it again to insert the final transcript. Connect either Doubao ASR or Alibaba Cloud FunASR using your own credentials.
 
-声写 VoxType 是一个基于 Rust/Tauri 的 Windows 桌面 AI 语音输入、语音转文字和听写工具。把光标放到任意输入框后，按全局快捷键开始说话，VoxType 会完成录音、当前 ASR 服务识别、可选大模型润色、写入剪贴板、自动粘贴和剪贴板恢复。
+**[下载 Windows x64 安装包 · Download](https://github.com/zkwi/VoxType/releases/latest)** · [项目主页](https://github.com/zkwi/VoxType) · [English README](https://github.com/zkwi/VoxType/blob/main/README.en.md)
 
-## Use Cases / 适合场景
+## 第一次听写 · First dictation
 
-- Windows voice typing and speech-to-text in chat apps, browsers, editors, forms, and office tools.
-- 中文语音输入、英文听写、多语言语音转文字，以及需要实时字幕的桌面输入场景。
-- Doubao ASR by default, optional Alibaba Cloud FunASR, and optional LLM polishing for cleaner long-form dictation.
-- A local-first open-source workflow with conservative privacy defaults.
+在 **Assets** 下载 `VoxType_*_x64-setup.exe`。安装后允许 Windows 桌面应用访问麦克风，在「语音与润色服务」中选一种服务，填好凭据并测试连接。打开记事本试说一句，确认出现文字即可开始日常使用。
 
-## Interface Preview / 界面预览
+Install the x64 setup file from **Assets** and allow microphone access in Windows. In **Speech & Polishing**, choose a provider, enter your credentials, and test the connection. Try your first sentence in Notepad.
 
-Home shows input status, links to trigger and microphone settings, and all-time local usage. 首页可直达触发和麦克风设置，并查看最近 7 日录音时长与累计用量。识别完成后可在首页查看、复制或立即清空本次文本。
+| 简体中文 | English |
+| --- | --- |
+| [配置豆包语音控制台 API Key](https://github.com/zkwi/VoxType/wiki/Setup-Guide#豆包-asr-配置) | [Set up Doubao speech recognition](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English#doubao-asr-setup) |
+| [配置阿里云百炼 FunASR](https://github.com/zkwi/VoxType/wiki/Setup-Guide#阿里云-funasr-配置) | [Set up Alibaba Cloud FunASR](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English#alibaba-cloud-funasr-setup) |
+| [修改快捷键或启用鼠标中键](https://github.com/zkwi/VoxType/wiki/Feature-Guide#3-全局触发) | [Change shortcuts or enable middle click](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English#3-global-triggers) |
+| [添加人名和术语热词](https://github.com/zkwi/VoxType/wiki/Setup-Guide#常用热词) | [Add names and technical terms](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English#hotwords) |
+| [缩短停录后的等待时间](https://github.com/zkwi/VoxType/wiki/Feature-Guide#15-延迟优化速查) | [Reduce dictation latency](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English#15-latency-optimization) |
+| [录音后没有识别到文字](https://github.com/zkwi/VoxType/wiki/Troubleshooting#没有识别到文字) | [No text was recognized](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English#no-text-was-recognized) |
+| [有识别结果但没自动粘贴](https://github.com/zkwi/VoxType/wiki/Troubleshooting#识别成功但没有粘贴) | [Text appears on Home but does not paste](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English#recognition-works-but-text-is-not-pasted) |
+
+## 常见问题 · Frequently asked questions
+
+### 能离线听写吗？ · Does dictation work offline?
+
+听写需要联网。音频直接发往选定的云端语音识别服务。豆包是默认服务，也可选阿里云。服务商分别管理额度和费用。
+
+Dictation needs an internet connection. Audio goes directly to the selected cloud speech service. Doubao is the default. Each provider sets its own rates and quotas.
+
+### 必须配置大模型吗？ · Do I need an LLM?
+
+普通听写只需语音识别服务。需要整理长段口述时，再[配置 OpenAI 兼容的大模型](https://github.com/zkwi/VoxType/wiki/Setup-Guide#4-可选配置大模型润色-api)。润色期间再次按触发键，可跳过润色并输出原文。
+
+Basic dictation needs only a speech service. For longer passages you can [configure an OpenAI-compatible model](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English#4-optional-configure-llm-polishing). Press the recording shortcut during editing to use the original transcript.
+
+### 会发送屏幕内容吗？ · What screen content is shared?
+
+屏幕上下文默认开启。识别时可附带 Windows OCR 文字。启用多模态润色时，默认可发送本轮压缩截图。可在「词库与上下文」中关闭屏幕上下文。最近上下文和自动热词历史默认关闭。[查看数据发送范围](https://github.com/zkwi/VoxType/blob/main/README.md#数据何时发往云端)
+
+Screen context is on by default. Recognition can include text from Windows OCR. If you enable multimodal editing, the model can also receive a compressed screenshot. Turn off screen context in **Vocabulary & Context** to exclude both. Recent context and automatic hotword history start disabled. [Review data sharing](https://github.com/zkwi/VoxType/blob/main/README.en.md#what-goes-to-cloud-services).
+
+## 界面预览 · Interface preview
 
 <img src="https://raw.githubusercontent.com/zkwi/VoxType/main/screenshots/voxtype-0.18.0-home-zh-CN.png" alt="VoxType 中文首页，显示启动方式、配置速览和示例统计" width="820">
 
-Speech & Polishing shows a compact health summary once setup is ready. 语音与润色服务页就绪时收起健康检查，展开可查看详情。最小润色字数与大模型开关在同一面板。
+在「语音与润色服务」页检查识别连接和可选的润色设置。
+
+Use **Speech & Polishing** to check speech recognition and adjust optional editing.
 
 <img src="https://raw.githubusercontent.com/zkwi/VoxType/main/screenshots/voxtype-0.18.0-services-en.png" alt="VoxType English Speech & Polishing and setup health check" width="820">
-
-## 简体中文
-
-- [用户配置指南](Setup-Guide)
-- [功能特性与使用优化](Feature-Guide)
-- [常见问题与排障](Troubleshooting)
-
-## English
-
-- [User Configuration Guide](Setup-Guide-English)
-- [Features and Usage Optimization](Feature-Guide-English)
-- [Troubleshooting](Troubleshooting-English)
-
-## Recommended Reading Order
-
-1. Configure the ASR provider first. Doubao ASR is the default; Alibaba Cloud FunASR is optional.
-2. Add hotwords and optional prompt preferences.
-3. Adjust daily preferences such as shortcut, paste mode, microphone, captions, startup, and tray behavior.
-4. Open `config.toml` only when troubleshooting low-level ASR, LLM timeout, caption geometry, or clipboard timing parameters.
-
-## Current Defaults Worth Knowing
-
-- Main trigger: `Ctrl + Q`.
-- Right Alt, Right Ctrl, and middle mouse triggers are off by default.
-- Recent context and automatic hotword candidates: off by default.
-- Screen context: on by default (`llm_mode = "screenshot"`, current display); sends compressed screenshots to multimodal AI polishing with automatic OCR fallback on text-only models, while Windows OCR still assists speech recognition and nothing is persisted to disk.
-- Optional LLM polishing: off by default; when enabled, thinking/reasoning is disabled with provider-specific adapters where supported.
-- ASR no-feedback fallback: defaults to 30 seconds and stops through the normal grace flow only when the provider returns no effective text feedback.
-- Doubao server endpointing example value: `end_window_size = 800`; Alibaba Cloud FunASR uses provider-specific sentence silence settings.
-- Update prompts provide an "Update now" action when a new installer is available.
-
-## Privacy Basics
-
-- `config.toml`, logs, local context files, and usage stats are local files and should not be committed.
-- Usage statistics record duration, character count, speed, and time estimates, not recognized text.
-- Recent context and automatic hotword history are disabled by default.
-- Screen context (compressed screenshot / Windows OCR) is temporary and not written to logs, stats, config, or cache.
-- The Privacy & local data page shows config, logs, storage/upload boundaries, and can clear recent context, automatic hotword history, and usage stats.
-- Diagnostic reports and logs should not include real API keys, recognized text, hotwords, prompts, recent context, screen OCR text, screenshots, automatic hotword history, or Windows username paths.
-
-## Search-Friendly FAQ
-
-### Is VoxType a Windows dictation app?
-
-Yes. VoxType is a Windows desktop dictation app that turns microphone speech into text and pastes it into the active input field.
-
-### Does VoxType require Doubao ASR?
-
-No. VoxType uses Doubao ASR by default, but you can switch to Alibaba Cloud FunASR in Speech & Polishing. The selected ASR provider's required credentials must be filled before recording, recognition, and paste actions are unlocked.
-
-### Is LLM polishing required?
-
-No. LLM polishing is optional. VoxType can run as a pure ASR voice input tool, and only calls an OpenAI-compatible LLM when polishing is enabled and configured.
-
-### Which LLM model should I use?
-
-Start with `qwen3.7-max` on DashScope/Bailian for daily polishing, or `qwen3.6-flash-2026-04-16` when latency matters more than edge-case accuracy. After changing Base URL, API Key, or model, VoxType automatically reruns the LLM adapter test after auto-save and saves the fastest strategy (and preserves any manual Thinking adapter choice); you can still rerun it manually when troubleshooting. For code paths, filenames, and highlighted UI items, use screenshot mode (default) or screen OCR with hotwords, or a manual check instead of relying on a model switch alone.

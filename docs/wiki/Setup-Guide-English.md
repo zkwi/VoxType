@@ -1,18 +1,12 @@
-# VoxType User Configuration Guide: Windows Voice Typing, Selectable ASR, and Optional LLM Polishing
+# Set up VoxType for Windows with Doubao ASR or Alibaba Cloud FunASR
 
-This page is the repository draft mirror for the GitHub Wiki `Setup-Guide-English` page, so the Wiki and repository docs do not drift apart. When updating the live Wiki, check this file as well.
+To start dictating, allow microphone access in Windows and connect one cloud speech recognition service. You can use basic dictation without an LLM API key.
 
-This guide is for first-time setup and daily VoxType use. It covers Windows voice typing, speech-to-text with Doubao streaming ASR or Alibaba Cloud FunASR, optional OpenAI-compatible LLM polishing, automatic paste, clipboard restore, hotwords, and troubleshooting. Start with the minimum setup that makes the main workflow usable, then enable quality, trigger, caption, update, and privacy-related options as needed.
-
-Chinese version: [声写 VoxType 用户配置指南](Setup-Guide)
+[Doubao credentials](#doubao-asr-setup) · [Alibaba Cloud API key and Workspace ID](#alibaba-cloud-funasr-setup) · [First dictation](#9-first-use-flow) · [简体中文](https://github.com/zkwi/VoxType/wiki/Setup-Guide)
 
 ## 1. Install and Check Windows Permissions
 
-VoxType targets Windows 10/11.
-
-Download the Windows installer from GitHub Releases:
-
-<https://github.com/zkwi/VoxType/releases>
+On Windows 10 or 11, download and run `VoxType_*_x64-setup.exe` from **Assets** on the [latest VoxType release](https://github.com/zkwi/VoxType/releases/latest). See the [screenshots and quick start](https://github.com/zkwi/VoxType/blob/main/README.en.md) for a preview.
 
 The installer includes the Microsoft Edge WebView2 Bootstrapper. On a clean machine without WebView2 Runtime, the installer installs it automatically.
 
@@ -382,12 +376,13 @@ github_repo = "zkwi/VoxType"
 5. Return to Home and put the cursor in a target input field.
 6. Press `Ctrl + Q` to start recording; press it again to stop. ASR no-feedback auto-stop defaults to 30 seconds and can be increased or disabled from General & Shortcuts.
 7. Wait for final recognition and optional polishing.
-8. If text does not appear in the target field, press `Ctrl + V` manually.
+8. If no text appears in the target field, check the result on Home. Copy it before pressing `Ctrl + V` so you do not paste the previous clipboard contents by mistake.
 
 ## 10. Next Steps
 
-- To improve recognition quality, read [Features and Usage Optimization](Feature-Guide-English).
-- For shortcut, paste, microphone, startup, or update issues, read [Troubleshooting](Troubleshooting-English).
+- Add names and technical terms as [hotwords](#hotwords) to help with recognition.
+- To reduce the wait after dictation, see [latency settings](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English#15-latency-optimization).
+- For shortcuts, missing text, or automatic paste issues, see [voice typing troubleshooting](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English).
 
 ## 11. Common Questions
 

@@ -1,10 +1,8 @@
-# Windows Voice Typing Features and Usage Optimization
+# VoxType voice typing guide · Shortcuts, hotwords, and automatic paste
 
-This page is the repository draft mirror for the GitHub Wiki `Feature-Guide-English` page, so the Wiki and repository docs do not drift apart.
+Press `Ctrl + Q` once to start dictating and again to stop. If names or technical terms come out wrong, add them as [hotwords](https://github.com/zkwi/VoxType/wiki/Setup-Guide-English#hotwords). If text takes too long to appear, try a recording with AI editing off and compare the wait.
 
-This page explains VoxType's Windows voice typing, speech-to-text, selectable ASR service, automatic paste, clipboard restore, and optional LLM polishing features. It focuses on when each feature is useful and how to tune it for speed, latency, and recognition quality.
-
-简体中文版本：[功能特性与使用优化](Feature-Guide)
+[Change recording shortcuts](#3-global-triggers) · [Restore the clipboard](#6-auto-paste-and-clipboard-restore) · [Reduce latency](#15-latency-optimization) · [简体中文](https://github.com/zkwi/VoxType/wiki/Feature-Guide)
 
 ## 1. Core Workflow
 
