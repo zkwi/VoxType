@@ -2,7 +2,7 @@
 
 To start dictating, allow microphone access in Windows and connect one cloud speech recognition service. You can use basic dictation without an LLM API key.
 
-[Doubao credentials](#doubao-asr-setup) · [Alibaba Cloud API key and Workspace ID](#alibaba-cloud-funasr-setup) · [First dictation](#9-first-use-flow) · [简体中文](https://github.com/zkwi/VoxType/wiki/Setup-Guide)
+[Doubao credentials](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide-English.md#doubao-asr-setup) · [Alibaba Cloud API key and Workspace ID](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide-English.md#alibaba-cloud-funasr-setup) · [First dictation](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide-English.md#9-first-use-flow) · [简体中文](https://github.com/zkwi/VoxType/wiki/Setup-Guide)
 
 ## 1. Install and Check Windows Permissions
 
@@ -380,8 +380,8 @@ github_repo = "zkwi/VoxType"
 
 ## 10. Next Steps
 
-- Add names and technical terms as [hotwords](#hotwords) to help with recognition.
-- To reduce the wait after dictation, see [latency settings](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English#15-latency-optimization).
+- Add names and technical terms as [hotwords](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide-English.md#hotwords) to help with recognition.
+- To reduce the wait after dictation, see [latency settings](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide-English.md#15-latency-optimization).
 - For shortcuts, missing text, or automatic paste issues, see [voice typing troubleshooting](https://github.com/zkwi/VoxType/wiki/Troubleshooting-English).
 
 ## 11. Common Questions

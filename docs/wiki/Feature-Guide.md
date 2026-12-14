@@ -1,8 +1,8 @@
 # 声写 VoxType 使用指南 · 快捷键、热词与自动粘贴
 
-日常听写时，按 `Ctrl + Q` 开始录音，再按一次结束。人名或术语容易识别错时，先添加[常用热词](https://github.com/zkwi/VoxType/wiki/Setup-Guide#常用热词)。如果停录后等待太久，可以先试一次关闭润色的听写，比较两次的等待时间。
+日常听写时，按 `Ctrl + Q` 开始录音，再按一次结束。人名或术语容易识别错时，先添加[常用热词](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Setup-Guide.md#常用热词)。如果停录后等待太久，可以先试一次关闭润色的听写，比较两次的等待时间。
 
-[更改录音快捷键](#3-全局触发) · [粘贴与剪贴板恢复](#6-自动输入与剪贴板恢复) · [缩短听写延迟](#15-延迟优化速查) · [English](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English)
+[更改录音快捷键](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide.md#3-全局触发) · [粘贴与剪贴板恢复](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide.md#6-自动输入与剪贴板恢复) · [缩短听写延迟](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Feature-Guide.md#15-延迟优化速查) · [English](https://github.com/zkwi/VoxType/wiki/Feature-Guide-English)
 
 ## 1. 核心工作流
 

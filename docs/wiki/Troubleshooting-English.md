@@ -2,7 +2,7 @@
 
 If recording never starts, check the shortcut. If recording starts but no words appear, check the microphone and speech service. If the transcript appears on Home, check the target app and clipboard.
 
-[Shortcut does nothing](#ctrl--q-does-nothing) · [No text recognized](#no-text-was-recognized) · [Speech service test fails](#asr-test-fails) · [Text does not paste](#recognition-works-but-text-is-not-pasted) · [简体中文](https://github.com/zkwi/VoxType/wiki/Troubleshooting)
+[Shortcut does nothing](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting-English.md#ctrl--q-does-nothing) · [No text recognized](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting-English.md#no-text-was-recognized) · [Speech service test fails](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting-English.md#asr-test-fails) · [Text does not paste](https://github.com/zkwi/VoxType/blob/main/docs/wiki/Troubleshooting-English.md#recognition-works-but-text-is-not-pasted) · [简体中文](https://github.com/zkwi/VoxType/wiki/Troubleshooting)
 
 ## Quick Checklist
 
