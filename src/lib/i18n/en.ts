@@ -69,7 +69,7 @@ export const en = {
   "overlayStatusAsrConnectFailed": "Connection failed. Check network or keys.",
   "overlayStatusAsrFinalTimeout": "Recognition timed out. Try again.",
   "overlayStatusAsrConnectionClosed": "Connection closed early. Try again.",
-  "overlayStatusAsrNoAudio": "No audio. Check your microphone and try again.",
+  "overlayStatusAsrNoAudio": "No audio. Check your mic.",
   "overlayStatusAsrNetworkFailed": "Cannot reach speech service. Check network.",
   "overlayStatusAsrServiceFailed": "Speech service error. Try again later.",
   "audioQualityOkTitle": "Latest recording quality looks normal",

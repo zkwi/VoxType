@@ -68,7 +68,7 @@ export const zhCN = {
   "overlayStatusAsrConnectFailed": "连接识别服务失败，请检查网络或配置。",
   "overlayStatusAsrFinalTimeout": "等待识别结果超时，请重试一次。",
   "overlayStatusAsrConnectionClosed": "识别连接提前关闭，请重试一次。",
-  "overlayStatusAsrNoAudio": "未收到音频，请检查麦克风后重试。",
+  "overlayStatusAsrNoAudio": "未收到音频，请检查麦克风。",
   "overlayStatusAsrNetworkFailed": "无法连接识别服务，请检查网络后重试。",
   "overlayStatusAsrServiceFailed": "识别服务返回异常，请稍后重试。",
   "audioQualityOkTitle": "本轮录音质量正常",

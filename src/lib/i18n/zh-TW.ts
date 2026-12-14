@@ -69,7 +69,7 @@ export const zhTW = {
   "overlayStatusAsrConnectFailed": "連線辨識服務失敗，請檢查網路或設定。",
   "overlayStatusAsrFinalTimeout": "等待辨識結果逾時，請重試一次。",
   "overlayStatusAsrConnectionClosed": "辨識連線提前關閉，請重試一次。",
-  "overlayStatusAsrNoAudio": "未收到音訊，請檢查麥克風後再試。",
+  "overlayStatusAsrNoAudio": "未收到音訊，請檢查麥克風。",
   "overlayStatusAsrNetworkFailed": "無法連線辨識服務，請檢查網路後重試。",
   "overlayStatusAsrServiceFailed": "辨識服務傳回異常，請稍後重試。",
   "audioQualityOkTitle": "本輪錄音品質正常",
